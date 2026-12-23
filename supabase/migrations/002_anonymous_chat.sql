@@ -31,7 +31,7 @@ create table if not exists public.anon_chat_sessions (
   preferred_language text not null default 'any' check (preferred_language in ('any', 'en', 'bn', 'ar', 'hi', 'ur')),
   status text not null default 'idle' check (status in ('idle', 'waiting', 'matched', 'ended')),
   current_room_id uuid,
-  inbox_channel text not null default ('iq-inbox-' || encode(gen_random_bytes(24), 'hex')),
+  inbox_channel text not null default ('iq-inbox-' || replace(gen_random_uuid()::text, '-', '') || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16)),
   queued_at timestamptz,
   last_heartbeat timestamptz not null default now(),
   expires_at timestamptz not null default (now() + interval '2 hours'),
@@ -40,7 +40,7 @@ create table if not exists public.anon_chat_sessions (
 
 -- Safe additive column upgrade if earlier version of 002 was already run
 alter table public.anon_chat_sessions
-  add column if not exists inbox_channel text not null default ('iq-inbox-' || encode(gen_random_bytes(24), 'hex'));
+  add column if not exists inbox_channel text not null default ('iq-inbox-' || replace(gen_random_uuid()::text, '-', '') || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16));
 
 create index if not exists idx_anon_chat_sessions_queue
   on public.anon_chat_sessions(status, queued_at asc)
@@ -57,7 +57,7 @@ create table if not exists public.anon_chat_rooms (
   id uuid primary key default gen_random_uuid(),
   session_a uuid not null references public.anon_chat_sessions(id) on delete cascade,
   session_b uuid not null references public.anon_chat_sessions(id) on delete cascade,
-  channel_secret text not null default encode(gen_random_bytes(24), 'hex'),
+  channel_secret text not null default (replace(gen_random_uuid()::text, '-', '') || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16)),
   status text not null default 'active' check (status in ('active', 'ended')),
   created_at timestamptz not null default now(),
   ended_at timestamptz,
@@ -67,7 +67,7 @@ create table if not exists public.anon_chat_rooms (
 
 -- Safe additive column upgrade if earlier version of 002 was already run
 alter table public.anon_chat_rooms
-  add column if not exists channel_secret text not null default encode(gen_random_bytes(24), 'hex');
+  add column if not exists channel_secret text not null default (replace(gen_random_uuid()::text, '-', '') || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16));
 
 create index if not exists idx_anon_chat_rooms_active
   on public.anon_chat_rooms(status, expires_at);
@@ -139,7 +139,7 @@ returns table (
 )
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_self public.anon_chat_sessions%rowtype;
@@ -244,7 +244,7 @@ begin
   end if;
 
   -- Create ephemeral room with 192-bit secret channel token and transition both sessions
-  v_new_secret := encode(gen_random_bytes(24), 'hex');
+  v_new_secret := replace(gen_random_uuid()::text, '-', '') || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16);
   insert into public.anon_chat_rooms (session_a, session_b, channel_secret, status, expires_at)
   values (v_self.id, v_partner.id, v_new_secret, 'active', now() + interval '2 hours')
   returning id into v_new_room_id;

@@ -8,10 +8,10 @@
 create extension if not exists "pgcrypto";
 
 alter table public.anon_chat_sessions
-  add column if not exists inbox_channel text not null default ('iq-inbox-' || encode(gen_random_bytes(24), 'hex'));
+  add column if not exists inbox_channel text not null default ('iq-inbox-' || replace(gen_random_uuid()::text, '-', '') || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16));
 
 alter table public.anon_chat_rooms
-  add column if not exists channel_secret text not null default encode(gen_random_bytes(24), 'hex');
+  add column if not exists channel_secret text not null default (replace(gen_random_uuid()::text, '-', '') || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16));
 
 drop function if exists public.match_anonymous_chat_session(uuid, text);
 
@@ -32,7 +32,7 @@ returns table (
 )
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_self public.anon_chat_sessions%rowtype;
@@ -131,7 +131,7 @@ begin
     return;
   end if;
 
-  v_new_secret := encode(gen_random_bytes(24), 'hex');
+  v_new_secret := replace(gen_random_uuid()::text, '-', '') || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16);
   insert into public.anon_chat_rooms (session_a, session_b, channel_secret, status, expires_at)
   values (v_self.id, v_partner.id, v_new_secret, 'active', now() + interval '2 hours')
   returning id into v_new_room_id;
