@@ -92,7 +92,9 @@ export interface TelemetryEvent {
 const TOKEN_SECRET =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
     ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString("hex");
+    : process.env.CHAT_SESSION_SECRET && process.env.CHAT_SESSION_SECRET.length >= 16
+      ? process.env.CHAT_SESSION_SECRET
+      : crypto.randomBytes(32).toString("hex");
 
 export function isSupabaseConfigured(): boolean {
   return Boolean(

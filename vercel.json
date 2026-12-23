@@ -5,7 +5,6 @@
   "outputDirectory": "dist",
   "functions": {
     "api/index.js": {
-      "runtime": "nodejs22.x",
       "maxDuration": 30,
       "includeFiles": "dist-server/**"
     }
@@ -13,7 +12,7 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "/api/index"
+      "destination": "/api/index.js"
     },
     {
       "source": "/((?!api/|assets/|src/).*)",

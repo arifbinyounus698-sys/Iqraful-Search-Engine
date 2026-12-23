@@ -1,0 +1,3843 @@
+// server/app.ts
+import express2 from "express";
+import { z as z2 } from "zod";
+
+// server/lib/anonChatRoutes.ts
+import express from "express";
+import { z } from "zod";
+
+// server/lib/anonChatService.ts
+import crypto2 from "crypto";
+
+// server/lib/store.ts
+import crypto from "crypto";
+import { createClient } from "@supabase/supabase-js";
+var TOKEN_SECRET = process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16 ? process.env.SESSION_SECRET : process.env.CHAT_SESSION_SECRET && process.env.CHAT_SESSION_SECRET.length >= 16 ? process.env.CHAT_SESSION_SECRET : crypto.randomBytes(32).toString("hex");
+function isSupabaseConfigured() {
+  return Boolean(
+    process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_ANON_KEY?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
+  );
+}
+var supabaseAdminClient = null;
+var supabaseAnonClient = null;
+function getSupabaseAdmin() {
+  if (!isSupabaseConfigured()) return null;
+  if (!supabaseAdminClient) {
+    supabaseAdminClient = createClient(
+      process.env.SUPABASE_URL.trim(),
+      process.env.SUPABASE_SERVICE_ROLE_KEY.trim(),
+      { auth: { persistSession: false, autoRefreshToken: false } }
+    );
+  }
+  return supabaseAdminClient;
+}
+function getSupabaseAnon() {
+  if (!isSupabaseConfigured()) return null;
+  if (!supabaseAnonClient) {
+    supabaseAnonClient = createClient(
+      process.env.SUPABASE_URL.trim(),
+      process.env.SUPABASE_ANON_KEY.trim(),
+      { auth: { persistSession: false, autoRefreshToken: false } }
+    );
+  }
+  return supabaseAnonClient;
+}
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+function verifyPassword(password, storedHash) {
+  const parts = storedHash.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  const keyBuf = Buffer.from(keyHex, "hex");
+  const derivedBuf = crypto.scryptSync(password, salt, keyBuf.length);
+  if (keyBuf.length !== derivedBuf.length) return false;
+  return crypto.timingSafeEqual(keyBuf, derivedBuf);
+}
+function safeCompareString(a, b) {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+function signToken(payload) {
+  const data = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = crypto.createHmac("sha256", TOKEN_SECRET).update(data).digest("base64url");
+  return `${data}.${sig}`;
+}
+function verifyToken(token) {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [data, sig] = parts;
+  const expected = crypto.createHmac("sha256", TOKEN_SECRET).update(data).digest("base64url");
+  if (!safeCompareString(sig, expected)) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(data, "base64url").toString("utf8"));
+    if (!decoded?.sub || !decoded?.exp || Date.now() > decoded.exp) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+var memoryUsers = /* @__PURE__ */ new Map();
+var memoryUsersByEmail = /* @__PURE__ */ new Map();
+var memoryHistory = /* @__PURE__ */ new Map();
+var memorySaved = /* @__PURE__ */ new Map();
+var memoryBookmarks = /* @__PURE__ */ new Map();
+var memoryConversations = /* @__PURE__ */ new Map();
+var memoryPreferences = /* @__PURE__ */ new Map();
+var memoryFeedback = [];
+var telemetryEvents = [];
+var categoryCounts = /* @__PURE__ */ new Map();
+var providerCounts = /* @__PURE__ */ new Map();
+var claimedAdminHash = null;
+var revokedTokens = /* @__PURE__ */ new Set();
+function recordTelemetry(event) {
+  telemetryEvents.unshift(event);
+  if (telemetryEvents.length > 250) telemetryEvents.length = 250;
+  providerCounts.set(event.provider, (providerCounts.get(event.provider) ?? 0) + 1);
+  if (event.route.startsWith("/api/search/")) {
+    const cat = event.route.replace("/api/search/", "");
+    categoryCounts.set(cat, (categoryCounts.get(cat) ?? 0) + 1);
+  } else if (event.route.startsWith("/api/ai/")) {
+    categoryCounts.set("ai", (categoryCounts.get("ai") ?? 0) + 1);
+  }
+}
+function getAdminSetupStatus() {
+  const envConfigured = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+  return {
+    envConfigured,
+    claimed: Boolean(claimedAdminHash),
+    requiresInitialClaim: !envConfigured && !claimedAdminHash
+  };
+}
+function claimInitialAdminPasscode(passcode) {
+  const envConfigured = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+  if (envConfigured || claimedAdminHash) {
+    return false;
+  }
+  claimedAdminHash = hashPassword(passcode);
+  return true;
+}
+function verifyAdminPasscode(passcode) {
+  const envPass = process.env.ADMIN_PASSCODE?.trim();
+  if (envPass) {
+    return safeCompareString(passcode, envPass);
+  }
+  if (!claimedAdminHash) return false;
+  return verifyPassword(passcode, claimedAdminHash);
+}
+function createAdminSessionToken() {
+  return signToken({ sub: "admin-console", role: "admin", exp: Date.now() + 1e3 * 60 * 60 * 8 });
+}
+async function registerUser(params) {
+  const email = params.email.trim().toLowerCase();
+  const displayName = params.displayName.trim() || email.split("@")[0];
+  if (isSupabaseConfigured()) {
+    const anon = getSupabaseAnon();
+    const { data, error } = await anon.auth.signUp({
+      email,
+      password: params.password,
+      options: { data: { display_name: displayName } }
+    });
+    if (error) throw new Error(error.message);
+    if (!data.user) throw new Error("Unable to create account.");
+    const appUser = {
+      id: data.user.id,
+      email: data.user.email ?? email,
+      displayName,
+      role: "user",
+      preferredLanguage: "en",
+      createdAt: data.user.created_at ?? (/* @__PURE__ */ new Date()).toISOString()
+    };
+    return {
+      user: appUser,
+      token: data.session?.access_token ?? "",
+      requiresEmailVerification: !data.session
+    };
+  }
+  if (memoryUsersByEmail.has(email)) {
+    throw new Error("An account with this email already exists.");
+  }
+  const id = crypto.randomUUID();
+  const user = {
+    id,
+    email,
+    displayName,
+    role: "user",
+    preferredLanguage: "en",
+    createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+    passwordHash: hashPassword(params.password)
+  };
+  memoryUsers.set(id, user);
+  memoryUsersByEmail.set(email, id);
+  memoryPreferences.set(id, {
+    theme: "dark",
+    language: "en",
+    safeSearch: true,
+    resultsPerPage: 12,
+    defaultAiMode: "overview"
+  });
+  const { passwordHash: _omit, ...publicUser } = user;
+  const token = signToken({ sub: id, role: "user", exp: Date.now() + 1e3 * 60 * 60 * 24 * 7 });
+  return { user: publicUser, token };
+}
+async function loginUser(params) {
+  const email = params.email.trim().toLowerCase();
+  if (isSupabaseConfigured()) {
+    const anon = getSupabaseAnon();
+    const { data, error } = await anon.auth.signInWithPassword({
+      email,
+      password: params.password
+    });
+    if (error || !data.user || !data.session) {
+      throw new Error(error?.message || "Invalid email or password.");
+    }
+    const admin = getSupabaseAdmin();
+    const { data: profile } = await admin.from("profiles").select("display_name, role, preferred_language, created_at").eq("id", data.user.id).maybeSingle();
+    return {
+      user: {
+        id: data.user.id,
+        email: data.user.email ?? email,
+        displayName: profile?.display_name || email.split("@")[0],
+        role: profile?.role === "admin" ? "admin" : "user",
+        preferredLanguage: profile?.preferred_language || "en",
+        createdAt: profile?.created_at || data.user.created_at
+      },
+      token: data.session.access_token
+    };
+  }
+  const userId = memoryUsersByEmail.get(email);
+  if (!userId) throw new Error("Invalid email or password.");
+  const user = memoryUsers.get(userId);
+  if (!user || !verifyPassword(params.password, user.passwordHash)) {
+    throw new Error("Invalid email or password.");
+  }
+  const { passwordHash: _omit, ...publicUser } = user;
+  const token = signToken({ sub: user.id, role: user.role, exp: Date.now() + 1e3 * 60 * 60 * 24 * 7 });
+  return { user: publicUser, token };
+}
+async function requestPasswordReset(emailRaw, redirectTo) {
+  const email = emailRaw.trim().toLowerCase();
+  if (isSupabaseConfigured()) {
+    const anon = getSupabaseAnon();
+    const { error } = await anon.auth.resetPasswordForEmail(
+      email,
+      redirectTo ? { redirectTo } : void 0
+    );
+    if (error) {
+      throw new Error(error.message);
+    }
+    return {
+      ok: true,
+      mode: "supabase",
+      message: "If an account exists for that email, a password reset link has been sent."
+    };
+  }
+  return {
+    ok: false,
+    mode: "preview",
+    message: "Password recovery emails require Supabase Auth and SMTP configured on the server. Add SUPABASE_URL and SUPABASE_ANON_KEY to enable email recovery."
+  };
+}
+async function resolveUserFromToken(authHeader) {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token || revokedTokens.has(token)) return null;
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.auth.getUser(token);
+    if (error || !data.user) return null;
+    const { data: profile } = await admin.from("profiles").select("display_name, role, preferred_language, created_at").eq("id", data.user.id).maybeSingle();
+    return {
+      id: data.user.id,
+      email: data.user.email ?? "",
+      displayName: profile?.display_name || (data.user.email ?? "").split("@")[0],
+      role: profile?.role === "admin" ? "admin" : "user",
+      preferredLanguage: profile?.preferred_language || "en",
+      createdAt: profile?.created_at || data.user.created_at
+    };
+  }
+  const verified = verifyToken(token);
+  if (!verified) return null;
+  if (verified.sub === "admin-console" && verified.role === "admin") {
+    return {
+      id: "admin-console",
+      email: "admin@iqraful.local",
+      displayName: "Administrator",
+      role: "admin",
+      preferredLanguage: "en",
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  const user = memoryUsers.get(verified.sub);
+  if (!user) return null;
+  const { passwordHash: _omit, ...publicUser } = user;
+  return publicUser;
+}
+function isAdminTokenValid(authHeader) {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+  const token = authHeader.slice(7).trim();
+  if (!token || revokedTokens.has(token)) return false;
+  const verified = verifyToken(token);
+  return Boolean(verified && verified.role === "admin");
+}
+function revokeBearerToken(authHeader) {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return;
+  const token = authHeader.slice(7).trim();
+  if (token) revokedTokens.add(token);
+}
+async function addSearchHistory(userId, item) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    await admin.from("search_history").insert({
+      user_id: userId,
+      query: item.query.slice(0, 500),
+      category: item.category,
+      language: item.language,
+      provider: item.provider ?? null
+    });
+    return;
+  }
+  const list = memoryHistory.get(userId) ?? [];
+  list.unshift({
+    id: crypto.randomUUID(),
+    userId,
+    query: item.query.slice(0, 500),
+    category: item.category,
+    language: item.language,
+    provider: item.provider,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  memoryHistory.set(userId, list.slice(0, 100));
+}
+async function getUserDashboardData(userId) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const [history, saved, bookmarks, conversations, prefs] = await Promise.all([
+      admin.from("search_history").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
+      admin.from("saved_searches").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
+      admin.from("bookmarks").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
+      admin.from("ai_conversations").select("*, ai_messages(*)").eq("user_id", userId).order("updated_at", { ascending: false }).limit(25),
+      admin.from("user_preferences").select("*").eq("user_id", userId).maybeSingle()
+    ]);
+    return {
+      history: (history.data ?? []).map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        query: r.query,
+        category: r.category,
+        language: r.language,
+        provider: r.provider ?? void 0,
+        createdAt: r.created_at
+      })),
+      savedSearches: (saved.data ?? []).map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        label: r.label,
+        query: r.query,
+        category: r.category,
+        createdAt: r.created_at
+      })),
+      bookmarks: (bookmarks.data ?? []).map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        title: r.title,
+        url: r.url,
+        snippet: r.snippet ?? "",
+        category: r.category,
+        sourceName: r.source_name ?? "",
+        createdAt: r.created_at
+      })),
+      conversations: (conversations.data ?? []).map((c) => ({
+        id: c.id,
+        userId: c.user_id,
+        title: c.title,
+        mode: c.mode,
+        language: c.language,
+        createdAt: c.created_at,
+        updatedAt: c.updated_at,
+        messages: (Array.isArray(c.ai_messages) ? c.ai_messages : []).map((m) => ({
+          id: String(m.id ?? ""),
+          role: m.role === "assistant" ? "assistant" : "user",
+          content: String(m.content ?? ""),
+          citations: Array.isArray(m.citations) ? m.citations : [],
+          modelName: m.model_name ? String(m.model_name) : void 0,
+          createdAt: String(m.created_at ?? "")
+        }))
+      })),
+      preferences: {
+        theme: prefs.data?.theme === "light" ? "light" : "dark",
+        language: prefs.data?.language ?? "en",
+        safeSearch: Boolean(prefs.data?.safe_search ?? true),
+        resultsPerPage: Number(prefs.data?.results_per_page ?? 12),
+        defaultAiMode: prefs.data?.default_ai_mode ?? "overview"
+      }
+    };
+  }
+  return {
+    history: memoryHistory.get(userId) ?? [],
+    savedSearches: memorySaved.get(userId) ?? [],
+    bookmarks: memoryBookmarks.get(userId) ?? [],
+    conversations: memoryConversations.get(userId) ?? [],
+    preferences: memoryPreferences.get(userId) ?? {
+      theme: "dark",
+      language: "en",
+      safeSearch: true,
+      resultsPerPage: 12,
+      defaultAiMode: "overview"
+    }
+  };
+}
+async function addSavedSearch(userId, item) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.from("saved_searches").insert({ user_id: userId, label: item.label, query: item.query, category: item.category }).select("*").single();
+    if (error) throw new Error(error.message);
+    return { id: data.id, userId: data.user_id, label: data.label, query: data.query, category: data.category, createdAt: data.created_at };
+  }
+  const created = {
+    id: crypto.randomUUID(),
+    userId,
+    label: item.label,
+    query: item.query,
+    category: item.category,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  const list = memorySaved.get(userId) ?? [];
+  list.unshift(created);
+  memorySaved.set(userId, list.slice(0, 100));
+  return created;
+}
+async function deleteSavedSearch(userId, id) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    await admin.from("saved_searches").delete().eq("id", id).eq("user_id", userId);
+    return;
+  }
+  memorySaved.set(userId, (memorySaved.get(userId) ?? []).filter((s) => s.id !== id));
+}
+async function addBookmark(userId, item) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.from("bookmarks").upsert(
+      {
+        user_id: userId,
+        title: item.title,
+        url: item.url,
+        snippet: item.snippet ?? "",
+        category: item.category ?? "web",
+        source_name: item.sourceName ?? ""
+      },
+      { onConflict: "user_id,url" }
+    ).select("*").single();
+    if (error) throw new Error(error.message);
+    return {
+      id: data.id,
+      userId: data.user_id,
+      title: data.title,
+      url: data.url,
+      snippet: data.snippet ?? "",
+      category: data.category,
+      sourceName: data.source_name ?? "",
+      createdAt: data.created_at
+    };
+  }
+  const list = memoryBookmarks.get(userId) ?? [];
+  const existingIdx = list.findIndex((b) => b.url === item.url);
+  const entry = {
+    id: existingIdx >= 0 ? list[existingIdx].id : crypto.randomUUID(),
+    userId,
+    title: item.title,
+    url: item.url,
+    snippet: item.snippet ?? "",
+    category: item.category ?? "web",
+    sourceName: item.sourceName ?? "",
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  if (existingIdx >= 0) list[existingIdx] = entry;
+  else list.unshift(entry);
+  memoryBookmarks.set(userId, list.slice(0, 100));
+  return entry;
+}
+async function deleteBookmark(userId, id) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    await admin.from("bookmarks").delete().eq("id", id).eq("user_id", userId);
+    return;
+  }
+  memoryBookmarks.set(userId, (memoryBookmarks.get(userId) ?? []).filter((b) => b.id !== id));
+}
+async function clearSearchHistory(userId) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    await admin.from("search_history").delete().eq("user_id", userId);
+    return;
+  }
+  memoryHistory.set(userId, []);
+}
+async function saveAiConversation(userId, payload) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    let convId = payload.conversationId;
+    if (convId) {
+      const { data: existing } = await admin.from("ai_conversations").select("id").eq("id", convId).eq("user_id", userId).maybeSingle();
+      if (!existing) convId = void 0;
+    }
+    if (!convId) {
+      const { data: conv2 } = await admin.from("ai_conversations").insert({ user_id: userId, title: payload.title.slice(0, 180), mode: payload.mode, language: payload.language }).select("id").single();
+      convId = conv2?.id;
+    }
+    if (convId) {
+      await admin.from("ai_messages").insert([
+        { conversation_id: convId, user_id: userId, role: "user", content: payload.userMessage, citations: [] },
+        {
+          conversation_id: convId,
+          user_id: userId,
+          role: "assistant",
+          content: payload.assistantMessage,
+          citations: payload.citations,
+          model_name: payload.modelName
+        }
+      ]);
+    }
+    return convId;
+  }
+  const list = memoryConversations.get(userId) ?? [];
+  let conv = payload.conversationId ? list.find((c) => c.id === payload.conversationId) : void 0;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  if (!conv) {
+    conv = {
+      id: crypto.randomUUID(),
+      userId,
+      title: payload.title.slice(0, 180),
+      mode: payload.mode,
+      language: payload.language,
+      createdAt: now,
+      updatedAt: now,
+      messages: []
+    };
+    list.unshift(conv);
+  }
+  conv.updatedAt = now;
+  conv.messages.push(
+    { id: crypto.randomUUID(), role: "user", content: payload.userMessage, citations: [], createdAt: now },
+    {
+      id: crypto.randomUUID(),
+      role: "assistant",
+      content: payload.assistantMessage,
+      citations: payload.citations,
+      modelName: payload.modelName,
+      createdAt: now
+    }
+  );
+  memoryConversations.set(userId, list.slice(0, 30));
+  return conv.id;
+}
+async function updateUserPreferences(userId, prefs, displayName) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    await admin.from("user_preferences").upsert({
+      user_id: userId,
+      theme: prefs.theme ?? "dark",
+      language: prefs.language ?? "en",
+      safe_search: prefs.safeSearch ?? true,
+      results_per_page: prefs.resultsPerPage ?? 12,
+      default_ai_mode: prefs.defaultAiMode ?? "overview"
+    });
+    if (displayName) {
+      await admin.from("profiles").update({ display_name: displayName.slice(0, 120) }).eq("id", userId);
+    }
+    return;
+  }
+  const current = memoryPreferences.get(userId) ?? {
+    theme: "dark",
+    language: "en",
+    safeSearch: true,
+    resultsPerPage: 12,
+    defaultAiMode: "overview"
+  };
+  memoryPreferences.set(userId, { ...current, ...prefs });
+  if (displayName) {
+    const user = memoryUsers.get(userId);
+    if (user) user.displayName = displayName.slice(0, 120);
+  }
+}
+async function addFeedback(item) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.from("search_feedback").insert({
+      user_id: item.userId ?? null,
+      query: item.query.slice(0, 500),
+      category: item.category,
+      rating: item.rating,
+      comment: (item.comment ?? "").slice(0, 1e3)
+    }).select("*").single();
+    if (error) throw new Error(error.message);
+    return data;
+  }
+  const entry = {
+    id: crypto.randomUUID(),
+    userId: item.userId ?? null,
+    query: item.query.slice(0, 500),
+    category: item.category,
+    rating: item.rating,
+    comment: (item.comment ?? "").slice(0, 1e3),
+    status: "open",
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  memoryFeedback.unshift(entry);
+  return entry;
+}
+async function getAdminOverview() {
+  let userCount = memoryUsers.size;
+  let feedbackList = memoryFeedback.slice(0, 50);
+  let usersList = Array.from(memoryUsers.values()).map(({ passwordHash: _o, ...u }) => u);
+  let supabaseSchemaReady = isSupabaseConfigured() ? false : null;
+  let supabaseSchemaError;
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const [profilesRes, usersRes, feedbackRes] = await Promise.all([
+      admin.from("profiles").select("id", { count: "exact", head: true }),
+      admin.from("profiles").select("id, email, display_name, role, preferred_language, created_at").order("created_at", { ascending: false }).limit(50),
+      admin.from("search_feedback").select("*").order("created_at", { ascending: false }).limit(50)
+    ]);
+    if (profilesRes.error || feedbackRes.error) {
+      supabaseSchemaReady = false;
+      supabaseSchemaError = profilesRes.error?.message || feedbackRes.error?.message;
+    } else {
+      supabaseSchemaReady = true;
+    }
+    userCount = profilesRes.count ?? 0;
+    usersList = (usersRes.data ?? []).map((p) => ({
+      id: p.id,
+      email: p.email ?? "",
+      displayName: p.display_name ?? "",
+      role: p.role === "admin" ? "admin" : "user",
+      preferredLanguage: p.preferred_language ?? "en",
+      createdAt: p.created_at ?? ""
+    }));
+    feedbackList = (feedbackRes.data ?? []).map((f) => ({
+      id: f.id,
+      userId: f.user_id,
+      query: f.query,
+      category: f.category,
+      rating: f.rating,
+      comment: f.comment ?? "",
+      status: f.status,
+      createdAt: f.created_at
+    }));
+  }
+  const totalRequests = telemetryEvents.length;
+  const errorCount = telemetryEvents.filter((e) => !e.ok).length;
+  const avgLatencyMs = totalRequests > 0 ? Math.round(telemetryEvents.reduce((sum, e) => sum + e.durationMs, 0) / totalRequests) : 0;
+  return {
+    storageMode: isSupabaseConfigured() ? "supabase_postgresql" : "local_preview_store",
+    supabaseConfigured: isSupabaseConfigured(),
+    supabaseSchemaReady,
+    supabaseSchemaError,
+    userCount,
+    totalRequests,
+    errorCount,
+    avgLatencyMs,
+    categoryBreakdown: Array.from(categoryCounts.entries()).map(([category, count]) => ({ category, count })),
+    providerUsage: Array.from(providerCounts.entries()).map(([provider, count]) => ({ provider, count })),
+    recentErrors: telemetryEvents.filter((e) => !e.ok).slice(0, 20),
+    feedback: feedbackList,
+    users: usersList
+  };
+}
+async function updateFeedbackStatus(id, status) {
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    await admin.from("search_feedback").update({ status }).eq("id", id);
+    return;
+  }
+  const found = memoryFeedback.find((f) => f.id === id);
+  if (found) found.status = status;
+}
+
+// server/lib/anonChatService.ts
+var SESSION_TTL_MS = 2 * 60 * 60 * 1e3;
+var HEARTBEAT_ACTIVE_MS = 45 * 1e3;
+var STALE_CLEANUP_MS = 2 * 60 * 1e3;
+var BLOCK_TTL_MS = 24 * 60 * 60 * 1e3;
+var MAX_MESSAGES_IN_ROOM = 200;
+var CHAT_SECRET = process.env.CHAT_SESSION_SECRET && process.env.CHAT_SESSION_SECRET.length >= 16 ? process.env.CHAT_SESSION_SECRET : process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16 ? process.env.SESSION_SECRET : crypto2.randomBytes(32).toString("hex");
+function dailySalt() {
+  const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  return `${CHAT_SECRET}:${day}`;
+}
+function hashValue(raw) {
+  return crypto2.createHmac("sha256", dailySalt()).update(raw).digest("hex").slice(0, 28);
+}
+function randomSecretHex(bytes = 24) {
+  return crypto2.randomBytes(bytes).toString("hex");
+}
+function buildRoomTopic(roomId, channelSecret) {
+  return `iq-room-${roomId}-${channelSecret}`;
+}
+function buildInboxTopic(sessionId, rawInbox) {
+  if (rawInbox && rawInbox.startsWith("iq-inbox-") && rawInbox.length >= 24) {
+    return rawInbox;
+  }
+  const fallbackSig = crypto2.createHmac("sha256", CHAT_SECRET).update(`inbox:${sessionId}`).digest("hex").slice(0, 32);
+  return `iq-inbox-${fallbackSig}`;
+}
+function buildRoomSecretFallback(roomId, rawSecret) {
+  if (rawSecret && rawSecret.length >= 24) return rawSecret;
+  return crypto2.createHmac("sha256", CHAT_SECRET).update(`room:${roomId}`).digest("hex").slice(0, 48);
+}
+var ALIAS_ADJ = [
+  "Cosmic",
+  "Stellar",
+  "Bright",
+  "Calm",
+  "Curious",
+  "Gentle",
+  "Azure",
+  "Silver",
+  "Solar",
+  "Polar",
+  "Aurora",
+  "Lunar",
+  "Swift",
+  "Kind",
+  "Open"
+];
+var ALIAS_NOUN = [
+  "Traveler",
+  "Explorer",
+  "Listener",
+  "Thinker",
+  "Seeker",
+  "Voyager",
+  "Horizon",
+  "Nomad",
+  "Beacon",
+  "Comet",
+  "Navigator",
+  "Observer",
+  "Guest"
+];
+function generateAlias() {
+  const adj = ALIAS_ADJ[crypto2.randomInt(ALIAS_ADJ.length)];
+  const noun = ALIAS_NOUN[crypto2.randomInt(ALIAS_NOUN.length)];
+  const num = crypto2.randomInt(100, 999);
+  return `${adj} ${noun} #${num}`;
+}
+var REGION_DISPLAY = (() => {
+  try {
+    return new Intl.DisplayNames(["en"], { type: "region" });
+  } catch {
+    return null;
+  }
+})();
+function extractCountryFromReq(req) {
+  const headerKeys = [
+    "cf-ipcountry",
+    "x-vercel-ip-country",
+    "x-appengine-country",
+    "fly-client-ip-country",
+    "x-country-code"
+  ];
+  for (const key of headerKeys) {
+    const raw = req.headers[key];
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    if (!value) continue;
+    const code = value.trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(code) && code !== "XX" && code !== "T1" && code !== "ZZ") {
+      return { code, label: REGION_DISPLAY?.of(code) || code };
+    }
+  }
+  return { code: null, label: "Global" };
+}
+function extractIpHash(req) {
+  const fwd = req.headers["x-forwarded-for"];
+  const raw = Array.isArray(fwd) ? fwd[0] : fwd;
+  const ip = raw ? raw.split(",")[0].trim() : req.socket?.remoteAddress || "unknown";
+  return hashValue(`ip:${ip}`);
+}
+function signSessionToken(sessionId) {
+  const payload = Buffer.from(
+    JSON.stringify({ sid: sessionId, exp: Date.now() + SESSION_TTL_MS })
+  ).toString("base64url");
+  const sig = crypto2.createHmac("sha256", CHAT_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+function verifySessionToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const clean = token.startsWith("Bearer ") ? token.slice(7).trim() : token.trim();
+  const parts = clean.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto2.createHmac("sha256", CHAT_SECRET).update(payload).digest("base64url");
+  const bufA = Buffer.from(sig);
+  const bufB = Buffer.from(expected);
+  if (bufA.length !== bufB.length || !crypto2.timingSafeEqual(bufA, bufB)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!parsed.sid || !parsed.exp || Date.now() > parsed.exp) return null;
+    if (!/^[0-9a-f-]{36}$/i.test(parsed.sid)) return null;
+    return parsed.sid;
+  } catch {
+    return null;
+  }
+}
+var SUSPICIOUS_URL_REGEX = /(bit\.ly|tinyurl\.com|grabify\.link|iplogger\.org|free-nitro|crypto-airdrop)/i;
+var SEVERE_ABUSE_REGEX = /(\bkill yourself\b|\bkys\b|\brape you\b)/i;
+var abuseCounters = /* @__PURE__ */ new Map();
+function getAbuseState(sessionId) {
+  let state = abuseCounters.get(sessionId);
+  if (!state) {
+    state = { msgTimestamps: [], recentTexts: [], abuseStrikes: 0, cooldownUntil: 0, joinTimestamps: [] };
+    abuseCounters.set(sessionId, state);
+  }
+  return state;
+}
+function sanitizeMessageText(raw) {
+  return raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim().slice(0, 1e3);
+}
+function checkMessageSafety(sessionId, text) {
+  const state = getAbuseState(sessionId);
+  const now = Date.now();
+  if (now < state.cooldownUntil) {
+    const secs = Math.ceil((state.cooldownUntil - now) / 1e3);
+    return { ok: false, reason: `Slow down \u2014 messaging paused for ${secs}s due to rapid activity.` };
+  }
+  if (!text) return { ok: false, reason: "Message cannot be empty." };
+  state.msgTimestamps = state.msgTimestamps.filter((t) => now - t < 6e4);
+  const burst = state.msgTimestamps.filter((t) => now - t < 4e3).length;
+  if (burst >= 6 || state.msgTimestamps.length >= 30) {
+    state.abuseStrikes += 1;
+    if (state.abuseStrikes >= 3) state.cooldownUntil = now + 2e4;
+    return { ok: false, reason: "You are sending messages too quickly. Please wait a few seconds." };
+  }
+  const normalized = text.toLowerCase();
+  state.recentTexts = state.recentTexts.filter((r) => now - r.at < 1e4);
+  if (state.recentTexts.filter((r) => r.text === normalized).length >= 2) {
+    return { ok: false, reason: "Duplicate spam message blocked. Please send a different message." };
+  }
+  if (/(.)\1{24,}/.test(text)) {
+    return { ok: false, reason: "Repeated character spam is not allowed." };
+  }
+  if (SUSPICIOUS_URL_REGEX.test(text)) {
+    state.abuseStrikes += 1;
+    return { ok: false, reason: "That link was blocked by automated safety checks." };
+  }
+  if (SEVERE_ABUSE_REGEX.test(text)) {
+    state.abuseStrikes += 2;
+    if (state.abuseStrikes >= 2) state.cooldownUntil = now + 6e4;
+    return { ok: false, reason: "Harmful or abusive content is not permitted in Anonymous Chat." };
+  }
+  state.msgTimestamps.push(now);
+  state.recentTexts.push({ text: normalized, at: now });
+  return { ok: true };
+}
+function checkJoinRateLimit(sessionId) {
+  const state = getAbuseState(sessionId);
+  const now = Date.now();
+  state.joinTimestamps = state.joinTimestamps.filter((t) => now - t < 3e4);
+  if (state.joinTimestamps.length >= 10) return false;
+  state.joinTimestamps.push(now);
+  return true;
+}
+var cachedCaps = null;
+var lastCleanupAt = 0;
+async function broadcastRealtimeEvent(topic, event, payload) {
+  const url = process.env.SUPABASE_URL?.trim();
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!url || !serviceKey) return { ok: false, status: null };
+  const endpoint = `${url.replace(/\/+$/, "")}/realtime/v1/api/broadcast`;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4e3);
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        apikey: serviceKey,
+        Authorization: `Bearer ${serviceKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        messages: [{ topic, event, payload }]
+      }),
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    return { ok: res.ok, status: res.status };
+  } catch {
+    return { ok: false, status: null };
+  }
+}
+async function checkSupabaseChatCapabilities(force = false) {
+  if (!force && cachedCaps && Date.now() < cachedCaps.expiresAt) {
+    return cachedCaps.value;
+  }
+  const configured = isSupabaseConfigured();
+  const emptyTables = {
+    anon_chat_sessions: false,
+    anon_chat_rooms: false,
+    anon_chat_messages: false,
+    anon_chat_blocks: false,
+    anon_chat_reports: false
+  };
+  if (!configured) {
+    const val2 = {
+      supabaseConfigured: false,
+      supabaseSchemaReady: false,
+      tables: emptyTables,
+      realtimeColumnsReady: false,
+      matchRpcReady: false,
+      cleanupRpcReady: false,
+      realtimeBroadcastOk: false,
+      realtimeBroadcastStatus: null,
+      missingMigration: "002_anonymous_chat.sql",
+      checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    cachedCaps = { value: val2, expiresAt: Date.now() + 3e4 };
+    return val2;
+  }
+  const admin = getSupabaseAdmin();
+  const tableNames = Object.keys(emptyTables);
+  const tableChecks = await Promise.all(
+    tableNames.map(async (name) => {
+      try {
+        const { error } = await admin.from(name).select("created_at").limit(1);
+        return [name, !error];
+      } catch {
+        return [name, false];
+      }
+    })
+  );
+  const tables = {};
+  for (const [k, ok] of tableChecks) tables[k] = ok;
+  const allTablesExist = Object.values(tables).every(Boolean);
+  let realtimeColumnsReady = false;
+  if (tables.anon_chat_sessions && tables.anon_chat_rooms) {
+    try {
+      const [sRes, rRes] = await Promise.all([
+        admin.from("anon_chat_sessions").select("inbox_channel").limit(1),
+        admin.from("anon_chat_rooms").select("channel_secret").limit(1)
+      ]);
+      realtimeColumnsReady = !sRes.error && !rRes.error;
+    } catch {
+      realtimeColumnsReady = false;
+    }
+  }
+  let cleanupRpcReady = false;
+  if (allTablesExist) {
+    try {
+      const { error } = await admin.rpc("cleanup_expired_anonymous_chat");
+      cleanupRpcReady = !error;
+    } catch {
+      cleanupRpcReady = false;
+    }
+  }
+  let matchRpcReady = false;
+  if (allTablesExist) {
+    try {
+      const { data, error } = await admin.rpc("match_anonymous_chat_session", {
+        p_session_id: "00000000-0000-0000-0000-000000000000",
+        p_preferred_lang: "any"
+      });
+      matchRpcReady = !error && Array.isArray(data);
+    } catch {
+      matchRpcReady = false;
+    }
+  }
+  const rtProbe = await broadcastRealtimeEvent(
+    `iq-probe-${crypto2.randomBytes(6).toString("hex")}`,
+    "iqraful:probe",
+    { ts: Date.now() }
+  );
+  let missingMigration = null;
+  if (!allTablesExist || !cleanupRpcReady || !matchRpcReady) {
+    missingMigration = "002_anonymous_chat.sql";
+  } else if (!realtimeColumnsReady) {
+    missingMigration = "003_anonymous_chat_realtime.sql";
+  }
+  const val = {
+    supabaseConfigured: true,
+    supabaseSchemaReady: allTablesExist && matchRpcReady && cleanupRpcReady,
+    tables,
+    realtimeColumnsReady,
+    matchRpcReady,
+    cleanupRpcReady,
+    realtimeBroadcastOk: rtProbe.ok,
+    realtimeBroadcastStatus: rtProbe.status,
+    missingMigration,
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  cachedCaps = { value: val, expiresAt: Date.now() + 6e4 };
+  return val;
+}
+async function maybeCleanupExpiredSupabase() {
+  const now = Date.now();
+  if (now - lastCleanupAt < 25e3) return;
+  lastCleanupAt = now;
+  try {
+    const admin = getSupabaseAdmin();
+    if (admin) await admin.rpc("cleanup_expired_anonymous_chat");
+  } catch {
+  }
+}
+var localSessions = /* @__PURE__ */ new Map();
+var localRooms = /* @__PURE__ */ new Map();
+var localBlocks = /* @__PURE__ */ new Map();
+function sweepLocalState() {
+  const now = Date.now();
+  for (const [k, exp] of localBlocks.entries()) {
+    if (exp <= now) localBlocks.delete(k);
+  }
+  for (const [sid, s] of localSessions.entries()) {
+    if (now - s.createdAt > SESSION_TTL_MS || now - s.lastHeartbeat > STALE_CLEANUP_MS) {
+      if (s.roomId) endLocalRoom(s.roomId);
+      localSessions.delete(sid);
+    }
+  }
+}
+function isLocalBlocked(hashA, hashB) {
+  const now = Date.now();
+  const k1 = `${hashA}:${hashB}`;
+  const k2 = `${hashB}:${hashA}`;
+  const e1 = localBlocks.get(k1);
+  if (e1 && e1 > now) return true;
+  if (e1) localBlocks.delete(k1);
+  const e2 = localBlocks.get(k2);
+  if (e2 && e2 > now) return true;
+  if (e2) localBlocks.delete(k2);
+  return false;
+}
+function endLocalRoom(roomId) {
+  const room = localRooms.get(roomId);
+  if (!room) return;
+  room.status = "ended";
+  room.messages = [];
+  for (const sid of [room.sessionA, room.sessionB]) {
+    const s = localSessions.get(sid);
+    if (s && s.roomId === roomId) {
+      s.roomId = null;
+      s.status = "idle";
+      s.queuedAt = null;
+    }
+  }
+  localRooms.delete(roomId);
+}
+async function getPublicChatConfig() {
+  const caps = await checkSupabaseChatCapabilities(false);
+  const supabaseUrl = process.env.SUPABASE_URL?.trim() || "";
+  const supabaseAnonKey = process.env.SUPABASE_ANON_KEY?.trim() || "";
+  const realtimeEnabled = Boolean(
+    caps.supabaseConfigured && caps.supabaseSchemaReady && caps.realtimeBroadcastOk && supabaseUrl && supabaseAnonKey
+  );
+  return {
+    realtimeEnabled,
+    supabaseUrl: realtimeEnabled ? supabaseUrl : null,
+    supabaseAnonKey: realtimeEnabled ? supabaseAnonKey : null,
+    transport: realtimeEnabled ? "supabase_realtime" : caps.supabaseSchemaReady ? "supabase_http_sync" : "server_http_sync",
+    backend: caps.supabaseSchemaReady ? "supabase_atomic" : "server_memory_fallback",
+    supabaseConfigured: caps.supabaseConfigured,
+    supabaseSchemaReady: caps.supabaseSchemaReady,
+    realtimeBroadcastOk: caps.realtimeBroadcastOk,
+    missingMigration: caps.missingMigration
+  };
+}
+async function getLiveStats() {
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    try {
+      const admin = getSupabaseAdmin();
+      const activeCutoff = new Date(Date.now() - HEARTBEAT_ACTIVE_MS).toISOString();
+      const [onlineRes, waitingRes, roomsRes] = await Promise.all([
+        admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).gt("last_heartbeat", activeCutoff).neq("status", "ended"),
+        admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).eq("status", "waiting").gt("last_heartbeat", activeCutoff),
+        admin.from("anon_chat_rooms").select("id", { count: "exact", head: true }).eq("status", "active")
+      ]);
+      return {
+        onlineCount: onlineRes.count ?? 0,
+        waitingCount: waitingRes.count ?? 0,
+        activeRooms: roomsRes.count ?? 0
+      };
+    } catch {
+    }
+  }
+  sweepLocalState();
+  const now = Date.now();
+  let onlineCount = 0;
+  let waitingCount = 0;
+  for (const s of localSessions.values()) {
+    if (now - s.lastHeartbeat <= HEARTBEAT_ACTIVE_MS && s.status !== "ended") {
+      onlineCount++;
+      if (s.status === "waiting") waitingCount++;
+    }
+  }
+  return { onlineCount, waitingCount, activeRooms: localRooms.size };
+}
+async function getAnonChatStatus(forceProbe = false) {
+  const caps = await checkSupabaseChatCapabilities(forceProbe);
+  const stats = await getLiveStats();
+  const realtimeEnabled = Boolean(caps.supabaseSchemaReady && caps.realtimeBroadcastOk);
+  return {
+    ...stats,
+    backend: caps.supabaseSchemaReady ? "supabase_realtime_atomic" : "server_memory_fallback",
+    transport: realtimeEnabled ? "supabase_realtime" : "http_sync",
+    supabaseConfigured: caps.supabaseConfigured,
+    supabaseChatReady: caps.supabaseSchemaReady,
+    realtimeColumnsReady: caps.realtimeColumnsReady,
+    realtimeBroadcastOk: caps.realtimeBroadcastOk,
+    realtimeBroadcastStatus: caps.realtimeBroadcastStatus,
+    matchRpcReady: caps.matchRpcReady,
+    cleanupRpcReady: caps.cleanupRpcReady,
+    missingMigration: caps.missingMigration,
+    tables: caps.tables,
+    checkedAt: caps.checkedAt
+  };
+}
+async function initOrResumeSession(params) {
+  const caps = await checkSupabaseChatCapabilities(false);
+  const verifiedSid = verifySessionToken(params.sessionToken);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    void maybeCleanupExpiredSupabase();
+    const admin = getSupabaseAdmin();
+    if (verifiedSid) {
+      const { data: existing } = await admin.from("anon_chat_sessions").select("*").eq("id", verifiedSid).maybeSingle();
+      if (existing && existing.status !== "ended") {
+        const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+        const expiresIso2 = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+        await admin.from("anon_chat_sessions").update({ last_heartbeat: nowIso2, expires_at: expiresIso2 }).eq("id", verifiedSid);
+        const synced = await syncSessionState(verifiedSid);
+        const inboxTopic = buildInboxTopic(existing.id, existing.inbox_channel);
+        return {
+          sessionToken: signSessionToken(existing.id),
+          sessionId: existing.id,
+          inboxChannel: inboxTopic,
+          self: {
+            alias: existing.alias,
+            countryCode: existing.country_code,
+            countryLabel: existing.country_label,
+            language: existing.preferred_language
+          },
+          ...synced
+        };
+      }
+    }
+    const sid2 = crypto2.randomUUID();
+    const deviceMaterial = params.deviceKey || crypto2.randomUUID();
+    const alias = generateAlias();
+    const inboxChannel2 = `iq-inbox-${randomSecretHex(24)}`;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const expiresIso = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+    const baseRow = {
+      id: sid2,
+      client_hash: hashValue(`dev:${deviceMaterial}`),
+      alias,
+      country_code: params.country.code,
+      country_label: params.country.label,
+      preferred_language: params.preferredLanguage,
+      status: "idle",
+      current_room_id: null,
+      queued_at: null,
+      last_heartbeat: nowIso,
+      expires_at: expiresIso
+    };
+    if (caps.realtimeColumnsReady) {
+      baseRow.inbox_channel = inboxChannel2;
+    }
+    const { error } = await admin.from("anon_chat_sessions").insert(baseRow);
+    if (error) {
+      throw new Error("Could not initialize anonymous chat session.");
+    }
+    const stats2 = await getLiveStats();
+    return {
+      sessionToken: signSessionToken(sid2),
+      sessionId: sid2,
+      inboxChannel: caps.realtimeColumnsReady ? inboxChannel2 : buildInboxTopic(sid2, null),
+      self: {
+        alias,
+        countryCode: params.country.code,
+        countryLabel: params.country.label,
+        language: params.preferredLanguage
+      },
+      status: "idle",
+      roomId: null,
+      channelName: null,
+      partner: null,
+      messages: [],
+      stats: stats2
+    };
+  }
+  sweepLocalState();
+  if (verifiedSid && localSessions.has(verifiedSid)) {
+    const existing = localSessions.get(verifiedSid);
+    existing.lastHeartbeat = Date.now();
+    const synced = await syncSessionState(existing.id);
+    return {
+      sessionToken: signSessionToken(existing.id),
+      sessionId: existing.id,
+      inboxChannel: existing.inboxChannel,
+      self: {
+        alias: existing.alias,
+        countryCode: existing.countryCode,
+        countryLabel: existing.countryLabel,
+        language: existing.preferredLanguage
+      },
+      ...synced
+    };
+  }
+  const sid = crypto2.randomUUID();
+  const inboxChannel = `iq-inbox-${randomSecretHex(24)}`;
+  const session = {
+    id: sid,
+    clientHash: hashValue(`dev:${params.deviceKey || crypto2.randomUUID()}`),
+    alias: generateAlias(),
+    countryCode: params.country.code,
+    countryLabel: params.country.label,
+    preferredLanguage: params.preferredLanguage,
+    status: "idle",
+    roomId: null,
+    inboxChannel,
+    queuedAt: null,
+    lastHeartbeat: Date.now(),
+    createdAt: Date.now(),
+    msgTimestamps: [],
+    recentTexts: [],
+    abuseStrikes: 0,
+    cooldownUntil: 0,
+    joinTimestamps: []
+  };
+  localSessions.set(sid, session);
+  const stats = await getLiveStats();
+  return {
+    sessionToken: signSessionToken(sid),
+    sessionId: sid,
+    inboxChannel,
+    self: {
+      alias: session.alias,
+      countryCode: session.countryCode,
+      countryLabel: session.countryLabel,
+      language: session.preferredLanguage
+    },
+    status: "idle",
+    roomId: null,
+    channelName: null,
+    partner: null,
+    messages: [],
+    stats
+  };
+}
+async function syncSessionState(sessionId) {
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const { data: session2 } = await admin.from("anon_chat_sessions").select("*").eq("id", sessionId).maybeSingle();
+    if (!session2) {
+      return {
+        status: "ended",
+        roomId: null,
+        channelName: null,
+        partner: null,
+        messages: [],
+        stats: await getLiveStats()
+      };
+    }
+    await admin.from("anon_chat_sessions").update({
+      last_heartbeat: (/* @__PURE__ */ new Date()).toISOString(),
+      expires_at: new Date(Date.now() + SESSION_TTL_MS).toISOString()
+    }).eq("id", sessionId);
+    if (session2.status === "matched" && session2.current_room_id) {
+      const { data: room } = await admin.from("anon_chat_rooms").select("*").eq("id", session2.current_room_id).eq("status", "active").maybeSingle();
+      if (room) {
+        const partnerId = room.session_a === sessionId ? room.session_b : room.session_a;
+        const [partnerRes, msgsRes] = await Promise.all([
+          admin.from("anon_chat_sessions").select("id, alias, country_code, country_label, preferred_language").eq("id", partnerId).maybeSingle(),
+          admin.from("anon_chat_messages").select("id, sender_session, content, created_at").eq("room_id", room.id).order("created_at", { ascending: true }).limit(MAX_MESSAGES_IN_ROOM)
+        ]);
+        if (partnerRes.data) {
+          const channelSecret = buildRoomSecretFallback(room.id, room.channel_secret);
+          return {
+            status: "matched",
+            roomId: room.id,
+            channelName: buildRoomTopic(room.id, channelSecret),
+            partner: {
+              alias: partnerRes.data.alias,
+              countryCode: partnerRes.data.country_code,
+              countryLabel: partnerRes.data.country_label,
+              language: partnerRes.data.preferred_language
+            },
+            messages: (msgsRes.data ?? []).map((m) => ({
+              id: m.id,
+              sender: m.sender_session === sessionId ? "self" : "partner",
+              content: m.content,
+              createdAt: m.created_at
+            })),
+            stats: await getLiveStats()
+          };
+        }
+      }
+      await admin.from("anon_chat_sessions").update({ status: "idle", current_room_id: null }).eq("id", sessionId);
+      return {
+        status: "ended",
+        roomId: null,
+        channelName: null,
+        partner: null,
+        messages: [],
+        stats: await getLiveStats()
+      };
+    }
+    return {
+      status: session2.status,
+      roomId: null,
+      channelName: null,
+      partner: null,
+      messages: [],
+      stats: await getLiveStats()
+    };
+  }
+  const session = localSessions.get(sessionId);
+  if (!session) {
+    return {
+      status: "ended",
+      roomId: null,
+      channelName: null,
+      partner: null,
+      messages: [],
+      stats: await getLiveStats()
+    };
+  }
+  session.lastHeartbeat = Date.now();
+  if (session.status === "matched" && session.roomId) {
+    const room = localRooms.get(session.roomId);
+    if (room && room.status === "active") {
+      const pid = room.sessionA === sessionId ? room.sessionB : room.sessionA;
+      const partner = localSessions.get(pid);
+      if (partner) {
+        return {
+          status: "matched",
+          roomId: room.id,
+          channelName: buildRoomTopic(room.id, room.channelSecret),
+          partner: {
+            alias: partner.alias,
+            countryCode: partner.countryCode,
+            countryLabel: partner.countryLabel,
+            language: partner.preferredLanguage
+          },
+          messages: room.messages.map((m) => ({
+            id: m.id,
+            sender: m.senderSessionId === sessionId ? "self" : "partner",
+            content: m.content,
+            createdAt: m.createdAt
+          })),
+          stats: await getLiveStats()
+        };
+      }
+    }
+    session.roomId = null;
+    session.status = "idle";
+  }
+  return {
+    status: session.status,
+    roomId: null,
+    channelName: null,
+    partner: null,
+    messages: [],
+    stats: await getLiveStats()
+  };
+}
+async function joinQueueAtomic(sessionId, preferredLanguage) {
+  if (!checkJoinRateLimit(sessionId)) {
+    throw new Error("RATE_LIMIT:Too many match requests. Please wait a few seconds.");
+  }
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    void maybeCleanupExpiredSupabase();
+    const admin = getSupabaseAdmin();
+    const { data: selfRow } = await admin.from("anon_chat_sessions").select("id, alias, country_code, country_label, preferred_language, inbox_channel").eq("id", sessionId).maybeSingle();
+    if (!selfRow) {
+      throw new Error("SESSION_EXPIRED:Your temporary chat session expired. Please start again.");
+    }
+    await admin.from("anon_chat_sessions").update({
+      preferred_language: preferredLanguage,
+      last_heartbeat: (/* @__PURE__ */ new Date()).toISOString(),
+      expires_at: new Date(Date.now() + SESSION_TTL_MS).toISOString()
+    }).eq("id", sessionId);
+    const { data: rpcRows, error } = await admin.rpc("match_anonymous_chat_session", {
+      p_session_id: sessionId,
+      p_preferred_lang: preferredLanguage
+    });
+    if (error) {
+      throw new Error("Unable to access matchmaking queue right now.");
+    }
+    const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
+    if (!row || !row.matched || !row.room_id) {
+      return {
+        status: "waiting",
+        roomId: null,
+        channelName: null,
+        partner: null,
+        messages: [],
+        stats: await getLiveStats()
+      };
+    }
+    let channelSecret2 = row.channel_secret || "";
+    let partnerInbox = row.partner_inbox_channel || "";
+    let partnerLang = row.partner_language || "any";
+    if (!channelSecret2) {
+      const { data: roomRow } = await admin.from("anon_chat_rooms").select("channel_secret").eq("id", row.room_id).maybeSingle();
+      channelSecret2 = buildRoomSecretFallback(row.room_id, roomRow?.channel_secret ?? null);
+    }
+    if (!partnerInbox) {
+      const { data: pRow } = await admin.from("anon_chat_sessions").select("inbox_channel, preferred_language").eq("id", row.partner_session_id).maybeSingle();
+      partnerInbox = buildInboxTopic(row.partner_session_id, pRow?.inbox_channel ?? null);
+      if (pRow?.preferred_language) partnerLang = pRow.preferred_language;
+    }
+    const channelName = buildRoomTopic(row.room_id, channelSecret2);
+    const partnerPayload = {
+      alias: row.partner_alias,
+      countryCode: row.partner_country_code,
+      countryLabel: row.partner_country_label,
+      language: partnerLang
+    };
+    const selfPayload = {
+      alias: selfRow.alias,
+      countryCode: selfRow.country_code,
+      countryLabel: selfRow.country_label,
+      language: preferredLanguage
+    };
+    void broadcastRealtimeEvent(partnerInbox, "chat:matched", {
+      roomId: row.room_id,
+      channelName,
+      partner: selfPayload
+    });
+    const { data: msgs } = await admin.from("anon_chat_messages").select("id, sender_session, content, created_at").eq("room_id", row.room_id).order("created_at", { ascending: true }).limit(MAX_MESSAGES_IN_ROOM);
+    return {
+      status: "matched",
+      roomId: row.room_id,
+      channelName,
+      partner: partnerPayload,
+      messages: (msgs ?? []).map((m) => ({
+        id: m.id,
+        sender: m.sender_session === sessionId ? "self" : "partner",
+        content: m.content,
+        createdAt: m.created_at
+      })),
+      stats: await getLiveStats()
+    };
+  }
+  sweepLocalState();
+  const self = localSessions.get(sessionId);
+  if (!self) {
+    throw new Error("SESSION_EXPIRED:Your temporary chat session expired. Please start again.");
+  }
+  self.preferredLanguage = preferredLanguage;
+  self.lastHeartbeat = Date.now();
+  if (self.status === "matched" && self.roomId && localRooms.has(self.roomId)) {
+    const synced = await syncSessionState(sessionId);
+    return synced;
+  }
+  self.status = "waiting";
+  self.queuedAt = self.queuedAt ?? Date.now();
+  const candidates = Array.from(localSessions.values()).filter(
+    (c) => c.id !== self.id && c.status === "waiting" && !c.roomId && Date.now() - c.lastHeartbeat <= HEARTBEAT_ACTIVE_MS && c.clientHash !== self.clientHash && !isLocalBlocked(self.clientHash, c.clientHash) && (preferredLanguage === "any" || c.preferredLanguage === "any" || c.preferredLanguage === preferredLanguage)
+  );
+  if (candidates.length === 0) {
+    return {
+      status: "waiting",
+      roomId: null,
+      channelName: null,
+      partner: null,
+      messages: [],
+      stats: await getLiveStats()
+    };
+  }
+  candidates.sort((a, b) => (a.queuedAt ?? 0) - (b.queuedAt ?? 0));
+  const partner = candidates[0];
+  const roomId = crypto2.randomUUID();
+  const channelSecret = randomSecretHex(24);
+  localRooms.set(roomId, {
+    id: roomId,
+    sessionA: self.id,
+    sessionB: partner.id,
+    channelSecret,
+    status: "active",
+    createdAt: Date.now(),
+    messages: []
+  });
+  self.status = "matched";
+  self.roomId = roomId;
+  self.queuedAt = null;
+  partner.status = "matched";
+  partner.roomId = roomId;
+  partner.queuedAt = null;
+  return {
+    status: "matched",
+    roomId,
+    channelName: buildRoomTopic(roomId, channelSecret),
+    partner: {
+      alias: partner.alias,
+      countryCode: partner.countryCode,
+      countryLabel: partner.countryLabel,
+      language: partner.preferredLanguage
+    },
+    messages: [],
+    stats: await getLiveStats()
+  };
+}
+async function cancelQueue(sessionId) {
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    await admin.from("anon_chat_sessions").update({ status: "idle", queued_at: null, last_heartbeat: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", sessionId).eq("status", "waiting");
+    return { ok: true, stats: await getLiveStats() };
+  }
+  const s = localSessions.get(sessionId);
+  if (s && s.status === "waiting") {
+    s.status = "idle";
+    s.queuedAt = null;
+  }
+  return { ok: true, stats: await getLiveStats() };
+}
+async function sendChatMessage(params) {
+  const clean = sanitizeMessageText(params.content);
+  const safety = checkMessageSafety(params.sessionId, clean);
+  if (!safety.ok) {
+    throw new Error(`WARNING:${safety.reason || "Message blocked by safety filter."}`);
+  }
+  const msgId = params.clientMsgId && /^[0-9a-f-]{36}$/i.test(params.clientMsgId) ? params.clientMsgId : crypto2.randomUUID();
+  const createdAt = (/* @__PURE__ */ new Date()).toISOString();
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const { data: session2 } = await admin.from("anon_chat_sessions").select("id, status, current_room_id").eq("id", params.sessionId).maybeSingle();
+    if (!session2 || session2.status !== "matched" || !session2.current_room_id) {
+      throw new Error("NOT_MATCHED:You are not connected to a partner right now.");
+    }
+    const { data: room2 } = await admin.from("anon_chat_rooms").select("id, session_a, session_b, channel_secret, status").eq("id", session2.current_room_id).eq("status", "active").maybeSingle();
+    if (!room2 || room2.session_a !== params.sessionId && room2.session_b !== params.sessionId) {
+      await admin.from("anon_chat_sessions").update({ status: "idle", current_room_id: null }).eq("id", params.sessionId);
+      throw new Error("ROOM_ENDED:Your partner has left the chat.");
+    }
+    const { error: insertErr } = await admin.from("anon_chat_messages").upsert(
+      {
+        id: msgId,
+        room_id: room2.id,
+        sender_session: params.sessionId,
+        content: clean,
+        created_at: createdAt
+      },
+      { onConflict: "id", ignoreDuplicates: true }
+    );
+    if (insertErr) {
+      throw new Error("Failed to deliver message.");
+    }
+    await admin.from("anon_chat_sessions").update({ last_heartbeat: createdAt }).eq("id", params.sessionId);
+    const channelSecret = buildRoomSecretFallback(room2.id, room2.channel_secret);
+    const topic = buildRoomTopic(room2.id, channelSecret);
+    const senderTag = crypto2.createHmac("sha256", channelSecret).update(params.sessionId).digest("hex").slice(0, 16);
+    void broadcastRealtimeEvent(topic, "message:new", {
+      roomId: room2.id,
+      id: msgId,
+      senderTag,
+      content: clean,
+      createdAt
+    });
+    return {
+      ok: true,
+      message: { id: msgId, sender: "self", content: clean, createdAt },
+      senderTag
+    };
+  }
+  const session = localSessions.get(params.sessionId);
+  if (!session || session.status !== "matched" || !session.roomId) {
+    throw new Error("NOT_MATCHED:You are not connected to a partner right now.");
+  }
+  const room = localRooms.get(session.roomId);
+  if (!room || room.status !== "active") {
+    throw new Error("ROOM_ENDED:Your partner has left the chat.");
+  }
+  if (!room.messages.some((m) => m.id === msgId)) {
+    room.messages.push({ id: msgId, senderSessionId: params.sessionId, content: clean, createdAt });
+    if (room.messages.length > MAX_MESSAGES_IN_ROOM) {
+      room.messages.splice(0, room.messages.length - MAX_MESSAGES_IN_ROOM);
+    }
+  }
+  return {
+    ok: true,
+    message: { id: msgId, sender: "self", content: clean, createdAt },
+    senderTag: ""
+  };
+}
+async function broadcastTyping(sessionId, isTyping) {
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (!caps.supabaseSchemaReady || !isSupabaseConfigured()) return { ok: true };
+  const admin = getSupabaseAdmin();
+  const { data: session } = await admin.from("anon_chat_sessions").select("current_room_id, status").eq("id", sessionId).maybeSingle();
+  if (!session || session.status !== "matched" || !session.current_room_id) return { ok: false };
+  const { data: room } = await admin.from("anon_chat_rooms").select("id, channel_secret, session_a, session_b, status").eq("id", session.current_room_id).eq("status", "active").maybeSingle();
+  if (!room || room.session_a !== sessionId && room.session_b !== sessionId) return { ok: false };
+  const channelSecret = buildRoomSecretFallback(room.id, room.channel_secret);
+  const senderTag = crypto2.createHmac("sha256", channelSecret).update(sessionId).digest("hex").slice(0, 16);
+  await broadcastRealtimeEvent(buildRoomTopic(room.id, channelSecret), "partner:typing", {
+    senderTag,
+    isTyping: Boolean(isTyping)
+  });
+  return { ok: true };
+}
+async function endActiveRoom(sessionId, reason) {
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const { data: session2 } = await admin.from("anon_chat_sessions").select("id, current_room_id").eq("id", sessionId).maybeSingle();
+    if (!session2 || !session2.current_room_id) {
+      await admin.from("anon_chat_sessions").update({ status: reason === "left" ? "ended" : "idle", queued_at: null }).eq("id", sessionId);
+      return { ended: false, partnerHash: null, roomId: null };
+    }
+    const roomId2 = session2.current_room_id;
+    const { data: room } = await admin.from("anon_chat_rooms").select("id, session_a, session_b, channel_secret, status").eq("id", roomId2).maybeSingle();
+    let partnerHash2 = null;
+    if (room) {
+      const partnerId = room.session_a === sessionId ? room.session_b : room.session_a;
+      const { data: partnerRow } = await admin.from("anon_chat_sessions").select("client_hash").eq("id", partnerId).maybeSingle();
+      partnerHash2 = partnerRow?.client_hash ?? null;
+      await admin.from("anon_chat_messages").delete().eq("room_id", roomId2);
+      await admin.from("anon_chat_rooms").delete().eq("id", roomId2);
+      await admin.from("anon_chat_sessions").update({ status: "idle", current_room_id: null, queued_at: null }).in("id", [room.session_a, room.session_b]);
+      const channelSecret = buildRoomSecretFallback(room.id, room.channel_secret);
+      const senderTag = crypto2.createHmac("sha256", channelSecret).update(sessionId).digest("hex").slice(0, 16);
+      await broadcastRealtimeEvent(buildRoomTopic(room.id, channelSecret), "partner:left", {
+        roomId: room.id,
+        reason,
+        senderTag
+      });
+    }
+    if (reason === "left") {
+      await admin.from("anon_chat_sessions").delete().eq("id", sessionId);
+    }
+    return { ended: true, partnerHash: partnerHash2, roomId: roomId2 };
+  }
+  const session = localSessions.get(sessionId);
+  if (!session) return { ended: false, partnerHash: null, roomId: null };
+  let partnerHash = null;
+  const roomId = session.roomId;
+  if (roomId) {
+    const room = localRooms.get(roomId);
+    if (room) {
+      const pid = room.sessionA === sessionId ? room.sessionB : room.sessionA;
+      partnerHash = localSessions.get(pid)?.clientHash ?? null;
+    }
+    endLocalRoom(roomId);
+  }
+  if (reason === "left") localSessions.delete(sessionId);
+  return { ended: Boolean(roomId), partnerHash, roomId };
+}
+async function blockPartnerAndEnd(sessionId) {
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const { data: self2 } = await admin.from("anon_chat_sessions").select("client_hash").eq("id", sessionId).maybeSingle();
+    const ended2 = await endActiveRoom(sessionId, "blocked");
+    if (self2?.client_hash && ended2.partnerHash) {
+      await admin.from("anon_chat_blocks").upsert({
+        blocker_hash: self2.client_hash,
+        blocked_hash: ended2.partnerHash,
+        expires_at: new Date(Date.now() + BLOCK_TTL_MS).toISOString()
+      });
+    }
+    return { ok: true, message: "User blocked for 24 hours. You will not be matched with them again." };
+  }
+  const self = localSessions.get(sessionId);
+  const ended = await endActiveRoom(sessionId, "blocked");
+  if (self && ended.partnerHash) {
+    localBlocks.set(`${self.clientHash}:${ended.partnerHash}`, Date.now() + BLOCK_TTL_MS);
+  }
+  return { ok: true, message: "User blocked for 24 hours. You will not be matched with them again." };
+}
+async function reportPartner(params) {
+  const caps = await checkSupabaseChatCapabilities(false);
+  const cleanDetails = params.details.trim().slice(0, 500);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    const { data: self } = await admin.from("anon_chat_sessions").select("client_hash, current_room_id").eq("id", params.sessionId).maybeSingle();
+    let reportedHash = "unknown";
+    let roomId = self?.current_room_id ?? null;
+    if (roomId) {
+      const { data: room } = await admin.from("anon_chat_rooms").select("session_a, session_b").eq("id", roomId).maybeSingle();
+      if (room) {
+        const pid = room.session_a === params.sessionId ? room.session_b : room.session_a;
+        const { data: pRow } = await admin.from("anon_chat_sessions").select("client_hash").eq("id", pid).maybeSingle();
+        if (pRow?.client_hash) reportedHash = pRow.client_hash;
+      }
+    }
+    await admin.from("anon_chat_reports").insert({
+      room_id: roomId,
+      reporter_hash: self?.client_hash ?? "unknown",
+      reported_hash: reportedHash,
+      reason: params.reason,
+      details: cleanDetails
+    });
+    if (params.alsoBlock) {
+      if (self?.client_hash && reportedHash !== "unknown") {
+        await admin.from("anon_chat_blocks").upsert({
+          blocker_hash: self.client_hash,
+          blocked_hash: reportedHash,
+          expires_at: new Date(Date.now() + BLOCK_TTL_MS).toISOString()
+        });
+      }
+      await endActiveRoom(params.sessionId, "blocked");
+    }
+    return {
+      ok: true,
+      message: params.alsoBlock ? "Report submitted and user blocked. Thank you for helping keep Iqraful safe." : "Report submitted anonymously. Thank you for helping keep Iqraful safe."
+    };
+  }
+  if (params.alsoBlock) {
+    await blockPartnerAndEnd(params.sessionId);
+  }
+  return {
+    ok: true,
+    message: params.alsoBlock ? "Report submitted and user blocked. Thank you for helping keep Iqraful safe." : "Report submitted anonymously. Thank you for helping keep Iqraful safe."
+  };
+}
+function computeSenderTag(channelName, sessionId) {
+  const secret = channelName.slice(8 + 36 + 1);
+  if (!secret) return "";
+  return crypto2.createHmac("sha256", secret).update(sessionId).digest("hex").slice(0, 16);
+}
+
+// server/lib/anonChatRoutes.ts
+var sessionBootBuckets = /* @__PURE__ */ new Map();
+function allowSessionBootstrap(ipHash) {
+  const now = Date.now();
+  const list = (sessionBootBuckets.get(ipHash) ?? []).filter((t) => now - t < 6e4);
+  if (list.length >= 40) return false;
+  list.push(now);
+  sessionBootBuckets.set(ipHash, list);
+  return true;
+}
+function readToken(req, bodyToken) {
+  const auth = req.headers.authorization;
+  if (auth && auth.startsWith("Bearer ")) return auth.slice(7).trim();
+  if (typeof bodyToken === "string" && bodyToken.length > 0) return bodyToken.trim();
+  return null;
+}
+function parseBodySafe(raw) {
+  if (raw && typeof raw === "object") return raw;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+var langSchema = z.enum(["any", "en", "bn", "ar", "hi", "ur"]).default("any");
+function createAnonChatRouter() {
+  const router = express.Router();
+  router.use("/leave", express.text({ type: "text/plain", limit: "4kb" }));
+  router.get("/config", async (_req, res) => {
+    try {
+      const config = await getPublicChatConfig();
+      res.setHeader("Cache-Control", "no-store");
+      res.json(config);
+    } catch {
+      res.status(503).json({
+        realtimeEnabled: false,
+        supabaseUrl: null,
+        supabaseAnonKey: null,
+        transport: "server_http_sync",
+        backend: "server_memory_fallback",
+        supabaseConfigured: false,
+        supabaseSchemaReady: false,
+        realtimeBroadcastOk: false,
+        missingMigration: "002_anonymous_chat.sql"
+      });
+    }
+  });
+  router.get("/status", async (req, res) => {
+    try {
+      const probe = req.query.probe === "1";
+      const status = await getAnonChatStatus(probe);
+      res.setHeader("Cache-Control", "no-store");
+      res.json(status);
+    } catch {
+      res.status(503).json({
+        onlineCount: 0,
+        waitingCount: 0,
+        activeRooms: 0,
+        backend: "server_memory_fallback",
+        transport: "http_sync",
+        supabaseConfigured: false,
+        supabaseChatReady: false
+      });
+    }
+  });
+  const sessionSchema = z.object({
+    sessionToken: z.string().optional(),
+    deviceKey: z.string().min(8).max(120).optional(),
+    preferredLanguage: langSchema
+  });
+  router.post("/session", async (req, res) => {
+    const ipHash = extractIpHash(req);
+    if (!allowSessionBootstrap(ipHash)) {
+      return res.status(429).json({ error: "Too many chat sessions created. Please wait a minute." });
+    }
+    const parsed = sessionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid session request." });
+    }
+    try {
+      const country = extractCountryFromReq(req);
+      const token = readToken(req, parsed.data.sessionToken);
+      const data = await initOrResumeSession({
+        sessionToken: token ?? void 0,
+        deviceKey: parsed.data.deviceKey,
+        preferredLanguage: parsed.data.preferredLanguage,
+        country
+      });
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, data.sessionId) : "";
+      const { sessionId: _omit, ...clientSafe } = data;
+      return res.json({ ...clientSafe, senderTag });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || "Unable to start chat session." });
+    }
+  });
+  router.get("/sync", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session expired or invalid." });
+    try {
+      const data = await syncSessionState(sid);
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({ ...data, senderTag });
+    } catch {
+      return res.status(500).json({ error: "Unable to sync chat state." });
+    }
+  });
+  router.post("/heartbeat", async (req, res) => {
+    const sid = verifySessionToken(readToken(req, req.body?.sessionToken));
+    if (!sid) return res.status(401).json({ error: "Chat session expired." });
+    try {
+      const data = await syncSessionState(sid);
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
+      return res.json({ ok: true, ...data, senderTag });
+    } catch {
+      return res.status(500).json({ error: "Heartbeat failed." });
+    }
+  });
+  const queueSchema = z.object({
+    preferredLanguage: langSchema
+  });
+  router.post("/queue/join", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    const parsed = queueSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: "Invalid language preference." });
+    try {
+      const data = await joinQueueAtomic(sid, parsed.data.preferredLanguage);
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
+      return res.json({ ...data, senderTag });
+    } catch (err) {
+      const msg = err.message || "";
+      if (msg.startsWith("RATE_LIMIT:")) return res.status(429).json({ error: msg.slice(11) });
+      if (msg.startsWith("SESSION_EXPIRED:")) return res.status(401).json({ error: msg.slice(16) });
+      return res.status(500).json({ error: "Matchmaking is temporarily unavailable." });
+    }
+  });
+  router.post("/queue/cancel", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    try {
+      const data = await cancelQueue(sid);
+      return res.json(data);
+    } catch {
+      return res.status(500).json({ error: "Could not cancel queue." });
+    }
+  });
+  const messageSchema = z.object({
+    content: z.string().min(1).max(1200),
+    clientMsgId: z.string().max(80).optional()
+  });
+  router.post("/message", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    const parsed = messageSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: "Please enter a valid message (1\u20131000 characters)." });
+    try {
+      const result = await sendChatMessage({
+        sessionId: sid,
+        content: parsed.data.content,
+        clientMsgId: parsed.data.clientMsgId
+      });
+      return res.json(result);
+    } catch (err) {
+      const msg = err.message || "";
+      if (msg.startsWith("WARNING:")) return res.status(422).json({ warning: msg.slice(8), error: msg.slice(8) });
+      if (msg.startsWith("NOT_MATCHED:")) return res.status(409).json({ error: msg.slice(12) });
+      if (msg.startsWith("ROOM_ENDED:")) return res.status(410).json({ error: msg.slice(11), roomEnded: true });
+      return res.status(500).json({ error: "Unable to send message right now." });
+    }
+  });
+  router.post("/typing", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    const isTyping = Boolean(req.body?.isTyping);
+    try {
+      await broadcastTyping(sid, isTyping);
+      return res.json({ ok: true });
+    } catch {
+      return res.json({ ok: false });
+    }
+  });
+  router.post("/end", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    try {
+      await endActiveRoom(sid, "ended");
+      return res.json({ ok: true, reason: "ended" });
+    } catch {
+      return res.status(500).json({ error: "Unable to end chat." });
+    }
+  });
+  router.post("/next", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    const parsed = queueSchema.safeParse(req.body ?? {});
+    const lang = parsed.success ? parsed.data.preferredLanguage : "any";
+    try {
+      await endActiveRoom(sid, "next");
+      const data = await joinQueueAtomic(sid, lang);
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
+      return res.json({ ...data, senderTag });
+    } catch (err) {
+      const msg = err.message || "";
+      if (msg.startsWith("RATE_LIMIT:")) return res.status(429).json({ error: msg.slice(11) });
+      return res.status(500).json({ error: "Unable to search for a new partner." });
+    }
+  });
+  router.post("/block", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    try {
+      const result = await blockPartnerAndEnd(sid);
+      return res.json(result);
+    } catch {
+      return res.status(500).json({ error: "Unable to block user." });
+    }
+  });
+  const reportSchema = z.object({
+    reason: z.enum(["spam", "harassment", "inappropriate", "scam", "other"]),
+    details: z.string().max(500).optional(),
+    alsoBlock: z.boolean().default(true)
+  });
+  router.post("/report", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    const parsed = reportSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: "Invalid report submission." });
+    try {
+      const result = await reportPartner({
+        sessionId: sid,
+        reason: parsed.data.reason,
+        details: parsed.data.details ?? "",
+        alsoBlock: parsed.data.alsoBlock
+      });
+      return res.json(result);
+    } catch {
+      return res.status(500).json({ error: "Unable to submit report." });
+    }
+  });
+  router.post("/leave", async (req, res) => {
+    const body = parseBodySafe(req.body);
+    const sid = verifySessionToken(readToken(req, body.sessionToken));
+    if (!sid) return res.status(200).json({ ok: true });
+    try {
+      await endActiveRoom(sid, "left");
+    } catch {
+    }
+    return res.json({ ok: true });
+  });
+  return router;
+}
+
+// server/lib/gemini.ts
+import { GoogleGenAI } from "@google/genai";
+var GEMINI_MODEL = "gemini-helium";
+var cachedClient = null;
+var quotaCooldownUntil = 0;
+var lastGeminiError = null;
+function isGeminiConfigured() {
+  const key = process.env.GEMINI_API_KEY;
+  return Boolean(key && key.trim().length > 0 && key !== "MY_GEMINI_API_KEY");
+}
+function isGeminiInQuotaCooldown() {
+  return Date.now() < quotaCooldownUntil;
+}
+function getGeminiHealthStatus() {
+  if (!isGeminiConfigured()) {
+    return { configured: false, status: "unconfigured", message: "GEMINI_API_KEY is not configured." };
+  }
+  if (isGeminiInQuotaCooldown()) {
+    return {
+      configured: true,
+      status: "quota_limited",
+      message: "Gemini API quota is currently exhausted. Check billing or tier limits in Settings > Secrets."
+    };
+  }
+  return { configured: true, status: "online" };
+}
+function handleGeminiError(err) {
+  const raw = err instanceof Error ? err.message : String(err ?? "AI request failed.");
+  const lower = raw.toLowerCase();
+  if (raw.includes("429") || lower.includes("quota") || lower.includes("resource_exhausted") || lower.includes("rate limit")) {
+    quotaCooldownUntil = Date.now() + 5 * 6e4;
+    lastGeminiError = "quota_exhausted";
+    return {
+      status: 429,
+      message: "AI Search is temporarily paused because the configured Gemini API key has reached its quota limit. Please check your Gemini API plan/billing or update GEMINI_API_KEY in Settings > Secrets."
+    };
+  }
+  if (raw.includes("401") || raw.includes("403") || lower.includes("api key not valid") || lower.includes("permission")) {
+    lastGeminiError = "auth_error";
+    return {
+      status: 502,
+      message: "The configured GEMINI_API_KEY was rejected by the upstream service. Please verify it in Settings > Secrets."
+    };
+  }
+  if (lower.includes("timeout") || lower.includes("aborted")) {
+    return { status: 504, message: "AI Search timed out while contacting the model. Please try again." };
+  }
+  return { status: 502, message: "AI Search is temporarily unavailable. Please try again shortly." };
+}
+function getGeminiClient() {
+  if (!isGeminiConfigured()) {
+    throw new Error("GEMINI_API_KEY is not configured on the server.");
+  }
+  if (!cachedClient) {
+    cachedClient = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+    });
+  }
+  return cachedClient;
+}
+function safeDomain(urlStr) {
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    return parsed.hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+function isSafeHttpUrl(urlStr) {
+  try {
+    const parsed = new URL(urlStr);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+function extractCitations(interaction) {
+  const seen = /* @__PURE__ */ new Set();
+  const citations = [];
+  const obj = interaction;
+  for (const step of obj?.steps ?? []) {
+    if (step?.type === "model_output") {
+      for (const block of step.content ?? []) {
+        if (block?.type === "text") {
+          for (const ann of block.annotations ?? []) {
+            if (ann?.type === "url_citation" && ann.url && isSafeHttpUrl(ann.url)) {
+              const normalized = ann.url.trim();
+              if (!seen.has(normalized)) {
+                seen.add(normalized);
+                citations.push({
+                  url: normalized,
+                  title: (ann.title || safeDomain(normalized) || normalized).trim(),
+                  domain: safeDomain(normalized)
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return citations;
+}
+var LANG_NAMES = {
+  en: "English",
+  bn: "Bengali (\u09AC\u09BE\u0982\u09B2\u09BE)",
+  ar: "Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629)",
+  hi: "Hindi (\u0939\u093F\u0928\u094D\u0926\u0940)",
+  ur: "Urdu (\u0627\u0631\u062F\u0648)"
+};
+function buildSystemInstruction(mode, language) {
+  const langName = LANG_NAMES[language] ?? "English";
+  const base = [
+    `You are Iqraful AI, the research and synthesis engine of Iqraful Global AI Search.`,
+    `Always respond in ${langName} unless the user explicitly asks for translation into another language.`,
+    `Use live search grounding to verify facts. Never invent facts, statistics, quotes, URLs, or citations.`,
+    `If reliable information is unavailable or uncertain, state that uncertainty transparently.`,
+    `Format responses cleanly in Markdown with concise headings, bullet points, or tables where helpful.`
+  ];
+  const modeInstructions = {
+    overview: "Provide a clear, structured AI Search Overview: start with a direct answer, then key takeaways with concise supporting points, and end with 2\u20133 helpful follow-up questions.",
+    deep: "Conduct a thorough Deep Research Report: include Executive Summary, Key Findings with nuance and trade-offs, Different Perspectives, Knowledge Gaps/Uncertainties, and Suggested Next Questions.",
+    summarize: "Produce a sharp, scannable summary of the topic or provided URL/article: include a 2-sentence TL;DR, 5 key bullet points, and important context.",
+    factcheck: "Act as a careful fact-checker. Clearly separate verified facts, disputed or nuanced claims, and unsupported claims. Explain what credible sources confirm or contradict the statement.",
+    translate: "Provide an accurate, natural translation preserving tone and nuance. If relevant, include brief cultural or terminology notes.",
+    compare: "Compare the requested options, products, technologies, or viewpoints objectively using a clean Markdown comparison table plus clear strengths, limitations, and best-fit scenarios.",
+    writing: "Assist the user with clear, publication-ready writing tailored to their request, grounded in accurate facts when applicable."
+  };
+  return `${base.join(" ")}
+
+Mode: ${modeInstructions[mode]}`;
+}
+async function runAiSearch(params) {
+  if (isGeminiInQuotaCooldown()) {
+    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+  }
+  const ai = getGeminiClient();
+  const mode = params.mode ?? "overview";
+  const language = params.language ?? "en";
+  const systemInstruction = buildSystemInstruction(mode, language);
+  const tools = [
+    { type: "google_search" }
+  ];
+  if (params.targetUrl && isSafeHttpUrl(params.targetUrl)) {
+    tools.push({ type: "url_context" });
+  }
+  let promptText = params.query.trim();
+  if (params.targetUrl && isSafeHttpUrl(params.targetUrl)) {
+    promptText = `Source URL to examine: ${params.targetUrl}
+
+User request: ${promptText}`;
+  }
+  const input = params.history && params.history.length > 0 ? [
+    ...params.history.slice(-8).map((msg) => ({
+      type: msg.role === "user" ? "user_input" : "model_output",
+      content: [{ type: "text", text: msg.content }]
+    })),
+    { type: "user_input", content: [{ type: "text", text: promptText }] }
+  ] : promptText;
+  const interaction = await ai.interactions.create({
+    model: GEMINI_MODEL,
+    input,
+    system_instruction: systemInstruction,
+    tools,
+    generation_config: mode === "deep" ? { thinking_level: "high" } : { thinking_level: "low" },
+    store: false
+  });
+  quotaCooldownUntil = 0;
+  lastGeminiError = null;
+  const answer = (interaction.output_text ?? "").trim();
+  const citations = extractCitations(interaction);
+  return {
+    answer,
+    citations,
+    model: GEMINI_MODEL,
+    mode,
+    language
+  };
+}
+async function runVisionSearch(params) {
+  if (isGeminiInQuotaCooldown()) {
+    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+  }
+  const ai = getGeminiClient();
+  const langName = LANG_NAMES[params.language ?? "en"] ?? "English";
+  const userPrompt = params.prompt?.trim() ? `${params.prompt.trim()}
+
+Also identify key objects, landmarks, text, or concepts in this image and search the web for verified information about them.` : "Identify what is shown in this image (objects, landmarks, text, species, or products), provide a clear explanation, list 3 suggested web search queries, and include verified web references where available.";
+  const interaction = await ai.interactions.create({
+    model: GEMINI_MODEL,
+    input: [
+      {
+        type: "image",
+        mime_type: params.mimeType,
+        data: params.imageBase64
+      },
+      {
+        type: "text",
+        text: userPrompt
+      }
+    ],
+    system_instruction: `You are Iqraful Visual Search. Respond in ${langName}. Be truthful about what you can and cannot identify visually. Never invent brands, prices, or identities.`,
+    tools: [{ type: "google_search" }],
+    generation_config: { thinking_level: "low" },
+    store: false
+  });
+  quotaCooldownUntil = 0;
+  lastGeminiError = null;
+  return {
+    answer: (interaction.output_text ?? "").trim(),
+    citations: extractCitations(interaction),
+    model: GEMINI_MODEL
+  };
+}
+async function runGroundedWebSearch(query, language = "en") {
+  if (isGeminiInQuotaCooldown()) {
+    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+  }
+  const ai = getGeminiClient();
+  const langName = LANG_NAMES[language] ?? "English";
+  const interaction = await ai.interactions.create({
+    model: GEMINI_MODEL,
+    input: `Search the web for: "${query}". Provide a concise 2-sentence factual overview in ${langName} based strictly on grounded web results.`,
+    tools: [{ type: "google_search" }],
+    generation_config: { thinking_level: "minimal" },
+    store: false
+  });
+  quotaCooldownUntil = 0;
+  lastGeminiError = null;
+  return {
+    overview: (interaction.output_text ?? "").trim(),
+    citations: extractCitations(interaction)
+  };
+}
+async function runDocumentSummary(params) {
+  if (isGeminiInQuotaCooldown()) {
+    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+  }
+  const ai = getGeminiClient();
+  const langName = LANG_NAMES[params.language ?? "en"] ?? "English";
+  const style = params.style ?? "executive";
+  const styleInstructions = {
+    executive: "Write a crisp Executive Summary with sections: Overview (2\u20133 sentences), Core Arguments/Findings (bullet points), Practical Implications, and Limitations or Open Questions.",
+    takeaways: "Extract the 7\u201310 most important Key Takeaways as clear, scannable bullet points backed directly by the supplied excerpt.",
+    methods: "Analyze the Methodology, Data/Evidence, and Results presented in the excerpt. Clearly note if methodological details are truncated or absent from the provided pages.",
+    bullets: "Produce a tight, rapid-read Bullet Brief: 1-line thesis, 5\u20136 concise bullets, and 3 terms/concepts worth knowing.",
+    simple: "Explain this document in plain, accessible language suitable for a curious student without losing factual accuracy. Include brief definitions for technical terms."
+  };
+  const trimmedText = params.text.trim().slice(0, 28e3);
+  const metaLines = [
+    `Title: ${params.title}`,
+    params.authors?.length ? `Authors: ${params.authors.join(", ")}` : "",
+    params.year ? `Year: ${params.year}` : "",
+    params.sourceUrl && isSafeHttpUrl(params.sourceUrl) ? `Source: ${params.sourceUrl}` : ""
+  ].filter(Boolean).join("\n");
+  const interaction = await ai.interactions.create({
+    model: GEMINI_MODEL,
+    input: `${metaLines}
+
+Extracted Document Text:
+"""
+${trimmedText}
+"""
+
+Please summarize strictly based on the extracted text above.`,
+    system_instruction: `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided document text. Never fabricate citations, figures, or conclusions not present in the excerpt. If the excerpt is partial (e.g., first pages only), transparently mention that the summary covers the provided portion.
+
+Style: ${styleInstructions[style]}`,
+    generation_config: { thinking_level: "low" },
+    store: false
+  });
+  quotaCooldownUntil = 0;
+  lastGeminiError = null;
+  return {
+    summary: (interaction.output_text ?? "").trim(),
+    model: GEMINI_MODEL,
+    style,
+    language: params.language ?? "en"
+  };
+}
+async function runGroundedShoppingSearch(query, language = "en") {
+  if (isGeminiInQuotaCooldown()) {
+    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+  }
+  const ai = getGeminiClient();
+  const langName = LANG_NAMES[language] ?? "English";
+  const interaction = await ai.interactions.create({
+    model: GEMINI_MODEL,
+    input: `Search the live web for real products matching: "${query}". Respond in ${langName}. List real, currently available product names, official or major retailers, and verified guidance without inventing prices, ratings, or stock counts. If an exact live price is not verified in search results, omit it.`,
+    tools: [{ type: "google_search" }],
+    generation_config: { thinking_level: "low" },
+    store: false
+  });
+  quotaCooldownUntil = 0;
+  lastGeminiError = null;
+  return {
+    summary: (interaction.output_text ?? "").trim(),
+    citations: extractCitations(interaction),
+    model: GEMINI_MODEL
+  };
+}
+
+// server/lib/pdfProxy.ts
+import dns from "dns/promises";
+import net from "net";
+var MAX_PDF_BYTES = 15 * 1024 * 1024;
+var MAX_REDIRECTS = 5;
+var FETCH_TIMEOUT_MS = 15e3;
+var PDF_UA = "IqrafulGlobalSearch/1.0 (+https://iqraful.search; Arif Bin Younus)";
+var ARCHIVE_METADATA_HOST = "archive.org";
+function isPrivateIpv4(ip) {
+  const parts = ip.split(".").map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+function isPrivateIpv6(ip) {
+  const lower = ip.toLowerCase();
+  if (lower === "::1" || lower === "::" || lower === "0:0:0:0:0:0:0:1") return true;
+  if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
+  if (lower.startsWith("fe80:") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) return true;
+  if (lower.startsWith("::ffff:")) {
+    const mapped = lower.slice(7);
+    if (net.isIPv4(mapped)) return isPrivateIpv4(mapped);
+  }
+  return false;
+}
+function isBlockedIp(ip) {
+  const family = net.isIP(ip);
+  if (family === 4) return isPrivateIpv4(ip);
+  if (family === 6) return isPrivateIpv6(ip);
+  return true;
+}
+async function assertPublicHttpUrl(rawUrl) {
+  if (!isSafeHttpUrl(rawUrl)) {
+    throw new Error("Only http and https URLs are supported.");
+  }
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    throw new Error("Access to local or internal hosts is not permitted.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("URLs containing credentials are not permitted.");
+  }
+  if (net.isIP(host)) {
+    if (isBlockedIp(host)) {
+      throw new Error("Access to private or reserved IP ranges is not permitted.");
+    }
+    return parsed;
+  }
+  const records = await dns.lookup(host, { all: true, verbatim: true });
+  if (!records || records.length === 0) {
+    throw new Error("Unable to resolve document host.");
+  }
+  for (const rec of records) {
+    if (isBlockedIp(rec.address)) {
+      throw new Error("Access to private or internal network addresses is not permitted.");
+    }
+  }
+  return parsed;
+}
+async function fetchWithSafeRedirects(initialUrl, accept, timeoutMs = FETCH_TIMEOUT_MS) {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const safeUrl = await assertPublicHttpUrl(currentUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res;
+    try {
+      res = await fetch(safeUrl.toString(), {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": PDF_UA,
+          Accept: accept
+        }
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) {
+        throw new Error("Upstream redirect was missing a destination.");
+      }
+      currentUrl = new URL(location, safeUrl.toString()).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error("Too many redirects while loading document.");
+}
+async function readStreamWithLimit(res, maxBytes) {
+  const lenHeader = Number(res.headers.get("content-length") ?? "0");
+  if (lenHeader > maxBytes) {
+    throw new Error("This PDF exceeds the 15 MB in-browser preview limit.");
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new Error("This PDF exceeds the 15 MB in-browser preview limit.");
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error("This PDF exceeds the 15 MB in-browser preview limit.");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
+async function resolveCandidatePdfUrl(rawUrl) {
+  const parsed = await assertPublicHttpUrl(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  if (host === "arxiv.org" || host === "export.arxiv.org") {
+    const absMatch = parsed.pathname.match(/^\/abs\/([^?#]+)/i);
+    if (absMatch) {
+      return `https://arxiv.org/pdf/${absMatch[1]}.pdf`;
+    }
+    if (parsed.pathname.startsWith("/pdf/") && !parsed.pathname.endsWith(".pdf")) {
+      return `https://arxiv.org${parsed.pathname}.pdf`;
+    }
+  }
+  if (host === ARCHIVE_METADATA_HOST || host === `www.${ARCHIVE_METADATA_HOST}`) {
+    const detailsMatch = parsed.pathname.match(/^\/details\/([^/?#]+)/i);
+    if (detailsMatch) {
+      const identifier = detailsMatch[1];
+      const metaUrl = `https://archive.org/metadata/${encodeURIComponent(identifier)}`;
+      const metaRes = await fetchWithSafeRedirects(metaUrl, "application/json", 8e3);
+      if (!metaRes.ok) {
+        throw new Error("Unable to locate a downloadable PDF on Internet Archive.");
+      }
+      const metaJson = await metaRes.json();
+      const pdfFile = (metaJson.files ?? []).find((f) => {
+        if (!f.name || f.private === "true") return false;
+        const lower = f.name.toLowerCase();
+        return lower.endsWith(".pdf") && !lower.includes("_encrypted");
+      });
+      if (!pdfFile?.name) {
+        throw new Error(
+          "This Internet Archive item does not provide a public direct PDF (it may be borrow-only or another format). You can open the original page or upload your own PDF."
+        );
+      }
+      return `https://archive.org/download/${encodeURIComponent(identifier)}/${pdfFile.name.split("/").map(encodeURIComponent).join("/")}`;
+    }
+  }
+  if (host === "openlibrary.org" || host === "www.openlibrary.org") {
+    throw new Error(
+      "Open Library provides book metadata and lending links rather than direct PDFs. Open the original link to check availability, or upload a local PDF to read and summarize."
+    );
+  }
+  return parsed.toString();
+}
+async function fetchVerifiedPdfBuffer(rawUrl) {
+  const candidateUrl = await resolveCandidatePdfUrl(rawUrl);
+  const res = await fetchWithSafeRedirects(candidateUrl, "application/pdf,application/octet-stream;q=0.9,*/*;q=0.2");
+  if (!res.ok) {
+    throw new Error(
+      res.status === 403 || res.status === 401 ? "The publisher restricts automated PDF loading. Open the original link in a new tab or upload a local copy." : `Could not load PDF from source (HTTP ${res.status}).`
+    );
+  }
+  const buffer = await readStreamWithLimit(res, MAX_PDF_BYTES);
+  if (buffer.length < 5) {
+    throw new Error("The source returned an empty file.");
+  }
+  const headerProbe = buffer.subarray(0, 1024).toString("latin1");
+  if (!headerProbe.includes("%PDF-")) {
+    throw new Error(
+      "This link did not return a direct PDF document (it may be a publisher landing page). Open the original link or upload a local PDF."
+    );
+  }
+  let filename = "document.pdf";
+  try {
+    const parsed = new URL(candidateUrl);
+    const lastSeg = decodeURIComponent(parsed.pathname.split("/").filter(Boolean).pop() || "document.pdf");
+    const safeName = lastSeg.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+    filename = safeName.toLowerCase().endsWith(".pdf") ? safeName : `${safeName}.pdf`;
+  } catch {
+    filename = "document.pdf";
+  }
+  return { buffer, resolvedUrl: candidateUrl, filename };
+}
+
+// server/lib/providers.ts
+var DEFAULT_UA = "IqrafulGlobalSearch/1.0 (+https://iqraful.search; Arif Bin Younus)";
+var gdeltCooldownUntil = 0;
+var newsCache = /* @__PURE__ */ new Map();
+var trendingCache = null;
+function withTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timeout after ${ms}ms`)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+async function fetchJsonWithTimeout(url, init = {}, timeoutMs = 8e3) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        "User-Agent": DEFAULT_UA,
+        Accept: "application/json",
+        ...init.headers ?? {}
+      }
+    });
+    if (!res.ok) {
+      throw new Error(`Upstream HTTP ${res.status}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function fetchTextWithTimeout(url, timeoutMs = 8e3) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { "User-Agent": DEFAULT_UA, Accept: "application/xml,text/xml,application/rss+xml,*/*" }
+    });
+    if (!res.ok) throw new Error(`Upstream HTTP ${res.status}`);
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function stripTags(input) {
+  return input.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n))).replace(/\s+/g, " ").trim();
+}
+function domainOf(urlStr) {
+  try {
+    return new URL(urlStr).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+function getProvidersStatus() {
+  return {
+    gemini: { configured: isGeminiConfigured(), envVar: "GEMINI_API_KEY", role: "AI Search, Grounding, Vision" },
+    brave: { configured: Boolean(process.env.BRAVE_SEARCH_API_KEY?.trim()), envVar: "BRAVE_SEARCH_API_KEY", role: "Web Search Upgrade" },
+    tavily: { configured: Boolean(process.env.TAVILY_API_KEY?.trim()), envVar: "TAVILY_API_KEY", role: "AI Research Search Upgrade" },
+    unsplash: { configured: Boolean(process.env.UNSPLASH_ACCESS_KEY?.trim()), envVar: "UNSPLASH_ACCESS_KEY", role: "Image Search Upgrade" },
+    pixabay: { configured: Boolean(process.env.PIXABAY_API_KEY?.trim()), envVar: "PIXABAY_API_KEY", role: "Image Search Upgrade" },
+    youtube: { configured: Boolean(process.env.YOUTUBE_API_KEY?.trim()), envVar: "YOUTUBE_API_KEY", role: "YouTube Data API v3" },
+    serpapi: { configured: Boolean(process.env.SERPAPI_KEY?.trim()), envVar: "SERPAPI_KEY", role: "Shopping Merchant Feed" },
+    openApisActive: [
+      "DuckDuckGo Instant Answer",
+      "Wikipedia OpenSearch",
+      "Wikimedia Commons",
+      "Internet Archive Video & Texts",
+      "GDELT DOC 2.0",
+      "World RSS Feeds",
+      "OpenAlex & Crossref",
+      "Open Library & arXiv",
+      "OpenStreetMap Nominatim"
+    ]
+  };
+}
+async function searchSuggestions(query, language = "en") {
+  const q = query.trim();
+  if (q.length < 2) return [];
+  const wikiLang = ["en", "bn", "ar", "hi", "ur"].includes(language) ? language : "en";
+  try {
+    const data = await fetchJsonWithTimeout(
+      `https://${wikiLang}.wikipedia.org/w/api.php?action=opensearch&limit=8&namespace=0&format=json&search=${encodeURIComponent(q)}`,
+      {},
+      4e3
+    );
+    if (Array.isArray(data?.[1]) && data[1].length > 0) {
+      return data[1].slice(0, 7);
+    }
+  } catch {
+  }
+  try {
+    const ddg = await fetchJsonWithTimeout(
+      `https://duckduckgo.com/ac/?q=${encodeURIComponent(q)}&type=list`,
+      {},
+      4e3
+    );
+    if (Array.isArray(ddg)) {
+      return ddg.map((i) => i.phrase ?? "").filter(Boolean).slice(0, 7);
+    }
+  } catch {
+  }
+  return [];
+}
+async function searchWeb(params) {
+  const rawQuery = params.query.trim();
+  const effectiveQuery = params.domainFilter?.trim() ? `${rawQuery} site:${params.domainFilter.trim().replace(/^https?:\/\//, "").split("/")[0]}` : rawQuery;
+  const lang = ["en", "bn", "ar", "hi", "ur"].includes(params.language ?? "") ? params.language : "en";
+  const page = Math.max(1, Math.min(5, params.page ?? 1));
+  const results = [];
+  const providersUsed = [];
+  const seenUrls = /* @__PURE__ */ new Set();
+  let aiOverview;
+  const pushUnique = (item) => {
+    if (!isSafeHttpUrl(item.url)) return;
+    const key = item.url.replace(/\/$/, "");
+    if (seenUrls.has(key)) return;
+    seenUrls.add(key);
+    results.push(item);
+  };
+  const braveKey = process.env.BRAVE_SEARCH_API_KEY?.trim();
+  if (braveKey) {
+    try {
+      const freshness = params.dateFilter === "day" ? "&freshness=pd" : params.dateFilter === "week" ? "&freshness=pw" : params.dateFilter === "month" ? "&freshness=pm" : "";
+      const data = await fetchJsonWithTimeout(
+        `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(effectiveQuery)}&count=12&offset=${(page - 1) * 10}${freshness}`,
+        { headers: { "X-Subscription-Token": braveKey } }
+      );
+      for (const r of data.web?.results ?? []) {
+        if (r.title && r.url) {
+          pushUnique({
+            title: stripTags(r.title),
+            url: r.url,
+            domain: domainOf(r.url),
+            snippet: stripTags(r.description ?? ""),
+            publishedAt: r.age,
+            source: "Brave Search"
+          });
+        }
+      }
+      if ((data.web?.results ?? []).length > 0) providersUsed.push("Brave Search");
+    } catch {
+    }
+  }
+  const tavilyKey = process.env.TAVILY_API_KEY?.trim();
+  if (tavilyKey && results.length < 6) {
+    try {
+      const data = await fetchJsonWithTimeout("https://api.tavily.com/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_key: tavilyKey,
+          query: effectiveQuery,
+          max_results: 10,
+          include_answer: true
+        })
+      });
+      if (data.answer && !aiOverview) aiOverview = data.answer;
+      for (const r of data.results ?? []) {
+        if (r.title && r.url) {
+          pushUnique({
+            title: stripTags(r.title),
+            url: r.url,
+            domain: domainOf(r.url),
+            snippet: stripTags(r.content ?? ""),
+            publishedAt: r.published_date,
+            source: "Tavily"
+          });
+        }
+      }
+      if ((data.results ?? []).length > 0) providersUsed.push("Tavily");
+    } catch {
+    }
+  }
+  const parallelTasks = [];
+  if (isGeminiConfigured() && !isGeminiInQuotaCooldown() && page === 1 && (results.length < 6 || !aiOverview)) {
+    parallelTasks.push(
+      withTimeout(runGroundedWebSearch(effectiveQuery, lang), 4e3).then((grounded) => {
+        if (grounded.overview && !aiOverview) aiOverview = grounded.overview;
+        for (const c of grounded.citations) {
+          pushUnique({
+            title: c.title,
+            url: c.url,
+            domain: c.domain,
+            snippet: `Verified web source retrieved for "${rawQuery}".`,
+            source: "Google Search Grounding"
+          });
+        }
+        if (grounded.citations.length > 0) providersUsed.push("Gemini Google Search Grounding");
+      }).catch((err) => {
+        handleGeminiError(err);
+      })
+    );
+  }
+  parallelTasks.push(
+    fetchJsonWithTimeout(
+      `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(rawQuery)}&srlimit=8&sroffset=${(page - 1) * 8}&format=json&utf8=1`
+    ).then((wiki) => {
+      const items = wiki.query?.search ?? [];
+      for (const item of items) {
+        const url = `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(item.title.replace(/ /g, "_"))}`;
+        pushUnique({
+          title: `${item.title} \u2014 Wikipedia`,
+          url,
+          domain: `${lang}.wikipedia.org`,
+          snippet: stripTags(item.snippet),
+          publishedAt: item.timestamp ? item.timestamp.slice(0, 10) : void 0,
+          source: "Wikipedia"
+        });
+      }
+      if (items.length > 0) providersUsed.push("Wikipedia");
+    }).catch(() => {
+    })
+  );
+  if (page === 1) {
+    parallelTasks.push(
+      fetchJsonWithTimeout(
+        `https://api.duckduckgo.com/?q=${encodeURIComponent(rawQuery)}&format=json&no_redirect=1&no_html=1`
+      ).then((ddg) => {
+        let added = 0;
+        if (ddg.AbstractText && ddg.AbstractURL) {
+          pushUnique({
+            title: ddg.Heading || rawQuery,
+            url: ddg.AbstractURL,
+            domain: domainOf(ddg.AbstractURL),
+            snippet: stripTags(ddg.AbstractText),
+            source: "DuckDuckGo Instant Answer"
+          });
+          added++;
+        }
+        for (const topic of ddg.RelatedTopics ?? []) {
+          if (topic.FirstURL && topic.Text) {
+            pushUnique({
+              title: stripTags(topic.Text).split(" - ")[0].slice(0, 100),
+              url: topic.FirstURL,
+              domain: domainOf(topic.FirstURL),
+              snippet: stripTags(topic.Text),
+              source: "DuckDuckGo"
+            });
+            added++;
+          }
+        }
+        if (added > 0) providersUsed.push("DuckDuckGo");
+      }).catch(() => {
+      })
+    );
+  }
+  await Promise.all(parallelTasks);
+  const filteredResults = params.domainFilter?.trim() ? results.filter((r) => r.domain.toLowerCase().includes(params.domainFilter.trim().toLowerCase())) : results;
+  const related = await searchSuggestions(rawQuery, lang);
+  return {
+    query: rawQuery,
+    page,
+    providers: Array.from(new Set(providersUsed)),
+    aiOverview,
+    results: filteredResults,
+    relatedSearches: related.filter((s) => s.toLowerCase() !== rawQuery.toLowerCase()).slice(0, 6)
+  };
+}
+async function searchImages(query, page = 1) {
+  const results = [];
+  const providers = [];
+  const unsplashKey = process.env.UNSPLASH_ACCESS_KEY?.trim();
+  if (unsplashKey) {
+    try {
+      const data = await fetchJsonWithTimeout(
+        `https://api.unsplash.com/search/photos?query=${encodeURIComponent(query)}&page=${page}&per_page=18`,
+        { headers: { Authorization: `Client-ID ${unsplashKey}` } }
+      );
+      for (const item of data.results ?? []) {
+        if (item.urls?.regular && item.links?.html && isSafeHttpUrl(item.urls.regular) && isSafeHttpUrl(item.links.html)) {
+          results.push({
+            title: item.alt_description || item.description || query,
+            imageUrl: item.urls.regular,
+            thumbUrl: item.urls.small && isSafeHttpUrl(item.urls.small) ? item.urls.small : item.urls.regular,
+            sourceUrl: item.links.html,
+            width: item.width,
+            height: item.height,
+            license: "Unsplash License",
+            author: item.user?.name,
+            provider: "Unsplash"
+          });
+        }
+      }
+      if ((data.results ?? []).length > 0) providers.push("Unsplash");
+    } catch {
+    }
+  }
+  const pixabayKey = process.env.PIXABAY_API_KEY?.trim();
+  if (pixabayKey && results.length < 12) {
+    try {
+      const data = await fetchJsonWithTimeout(
+        `https://pixabay.com/api/?key=${encodeURIComponent(pixabayKey)}&q=${encodeURIComponent(query)}&image_type=photo&page=${page}&per_page=18&safesearch=true`
+      );
+      for (const h of data.hits ?? []) {
+        if (h.webformatURL && h.pageURL && isSafeHttpUrl(h.webformatURL) && isSafeHttpUrl(h.pageURL)) {
+          results.push({
+            title: h.tags || query,
+            imageUrl: h.largeImageURL && isSafeHttpUrl(h.largeImageURL) ? h.largeImageURL : h.webformatURL,
+            thumbUrl: h.webformatURL,
+            sourceUrl: h.pageURL,
+            width: h.imageWidth,
+            height: h.imageHeight,
+            license: "Pixabay Content License",
+            author: h.user,
+            provider: "Pixabay"
+          });
+        }
+      }
+      if ((data.hits ?? []).length > 0) providers.push("Pixabay");
+    } catch {
+    }
+  }
+  try {
+    const offset = (page - 1) * 18;
+    const wiki = await fetchJsonWithTimeout(
+      `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(query + " filetype:bitmap")}&gsrlimit=20&gsroffset=${offset}&prop=imageinfo&iiprop=url|size|extmetadata|mime&iiurlwidth=640&format=json`
+    );
+    const pages = Object.values(wiki.query?.pages ?? {});
+    let count = 0;
+    for (const p of pages) {
+      const info = p.imageinfo?.[0];
+      if (!info?.thumburl || !info.descriptionurl || !isSafeHttpUrl(info.thumburl) || !isSafeHttpUrl(info.descriptionurl)) continue;
+      if (info.width && info.width < 200) continue;
+      results.push({
+        title: p.title.replace(/^File:/, "").replace(/\.[a-zA-Z0-9]+$/, "").replace(/_/g, " "),
+        imageUrl: info.url && isSafeHttpUrl(info.url) ? info.url : info.thumburl,
+        thumbUrl: info.thumburl,
+        sourceUrl: info.descriptionurl,
+        width: info.width,
+        height: info.height,
+        license: stripTags(info.extmetadata?.LicenseShortName?.value ?? "Wikimedia Commons"),
+        author: stripTags(info.extmetadata?.Artist?.value ?? ""),
+        provider: "Wikimedia Commons"
+      });
+      count++;
+    }
+    if (count > 0) providers.push("Wikimedia Commons");
+  } catch {
+  }
+  return { query, page, providers, results };
+}
+async function searchVideos(query, page = 1) {
+  const results = [];
+  const providers = [];
+  const ytKey = process.env.YOUTUBE_API_KEY?.trim();
+  if (ytKey) {
+    try {
+      const data = await fetchJsonWithTimeout(
+        `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=${encodeURIComponent(query)}&key=${encodeURIComponent(ytKey)}`
+      );
+      for (const item of data.items ?? []) {
+        const videoId = item.id?.videoId;
+        if (!videoId || !item.snippet?.title) continue;
+        results.push({
+          title: stripTags(item.snippet.title),
+          url: `https://www.youtube.com/watch?v=${videoId}`,
+          thumbUrl: item.snippet.thumbnails?.high?.url || item.snippet.thumbnails?.medium?.url || "",
+          channel: item.snippet.channelTitle || "YouTube",
+          description: stripTags(item.snippet.description ?? ""),
+          publishedAt: item.snippet.publishedAt?.slice(0, 10),
+          provider: "YouTube Data API"
+        });
+      }
+      if ((data.items ?? []).length > 0) providers.push("YouTube Data API");
+    } catch {
+    }
+  }
+  try {
+    const ia = await fetchJsonWithTimeout(
+      `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${query}) AND mediatype:movies`)}&fl[]=identifier,title,description,creator,publicdate&rows=12&page=${page}&output=json`
+    );
+    const docs = ia.response?.docs ?? [];
+    for (const d of docs) {
+      if (!d.identifier || !d.title) continue;
+      const desc = Array.isArray(d.description) ? d.description.join(" ") : d.description ?? "";
+      const creator = Array.isArray(d.creator) ? d.creator[0] : d.creator ?? "Internet Archive";
+      results.push({
+        title: stripTags(d.title),
+        url: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
+        thumbUrl: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`,
+        channel: stripTags(creator || "Internet Archive"),
+        description: stripTags(desc).slice(0, 220),
+        publishedAt: d.publicdate ? d.publicdate.slice(0, 10) : void 0,
+        provider: "Internet Archive"
+      });
+    }
+    if (docs.length > 0) providers.push("Internet Archive");
+  } catch {
+  }
+  return { query, page, providers, results };
+}
+var TOPIC_RSS_FEEDS = {
+  world: [
+    { name: "BBC World", url: "https://feeds.bbci.co.uk/news/world/rss.xml" },
+    { name: "Al Jazeera", url: "https://www.aljazeera.com/xml/rss/all.xml" }
+  ],
+  technology: [
+    { name: "BBC Technology", url: "https://feeds.bbci.co.uk/news/technology/rss.xml" },
+    { name: "Ars Technica", url: "https://feeds.arstechnica.com/arstechnica/index" }
+  ],
+  science: [
+    { name: "BBC Science", url: "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml" },
+    { name: "ScienceDaily", url: "https://www.sciencedaily.com/rss/top/science.xml" }
+  ],
+  business: [
+    { name: "BBC Business", url: "https://feeds.bbci.co.uk/news/business/rss.xml" }
+  ],
+  education: [
+    { name: "BBC Education", url: "https://feeds.bbci.co.uk/news/education/rss.xml" }
+  ],
+  politics: [
+    { name: "BBC Politics", url: "https://feeds.bbci.co.uk/news/politics/rss.xml" }
+  ]
+};
+function parseRssItems(xml, publisher, topic) {
+  const items = [];
+  const itemRegex = /<item\b[\s\S]*?<\/item>/gi;
+  const matches = xml.match(itemRegex) ?? [];
+  for (const raw of matches.slice(0, 12)) {
+    const title = raw.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? "";
+    const link = raw.match(/<link\b[^>]*>([\s\S]*?)<\/link>/i)?.[1] ?? "";
+    const desc = raw.match(/<description\b[^>]*>([\s\S]*?)<\/description>/i)?.[1] ?? "";
+    const pubDate = raw.match(/<pubDate\b[^>]*>([\s\S]*?)<\/pubDate>/i)?.[1] ?? "";
+    const imgMatch = raw.match(/<media:thumbnail[^>]+url=["']([^"']+)["']/i)?.[1] || raw.match(/<enclosure[^>]+url=["']([^"']+)["'][^>]+type=["']image/i)?.[1];
+    const cleanUrl = stripTags(link);
+    if (title && isSafeHttpUrl(cleanUrl)) {
+      items.push({
+        title: stripTags(title),
+        url: cleanUrl,
+        publisher,
+        publishedAt: pubDate ? new Date(stripTags(pubDate)).toISOString().slice(0, 10) : "",
+        snippet: stripTags(desc).slice(0, 220),
+        imageUrl: imgMatch && isSafeHttpUrl(imgMatch) ? imgMatch : void 0,
+        topic,
+        provider: "World RSS"
+      });
+    }
+  }
+  return items;
+}
+async function searchNews(params) {
+  const topic = (params.topic || "world").toLowerCase();
+  const query = params.query?.trim() ?? "";
+  const cacheKey = `${topic}|${query.toLowerCase()}|${(params.country ?? "").toLowerCase()}`;
+  const cached = newsCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+  const results = [];
+  const providers = [];
+  const seen = /* @__PURE__ */ new Set();
+  const pushUnique = (item) => {
+    if (!isSafeHttpUrl(item.url) || seen.has(item.url)) return;
+    seen.add(item.url);
+    results.push(item);
+  };
+  const gdeltQuery = query ? `${query}${params.country ? ` sourcecountry:${params.country}` : ""}` : topic === "world" ? "international OR global" : topic;
+  const tasks = [];
+  if (Date.now() >= gdeltCooldownUntil) {
+    tasks.push(
+      fetchJsonWithTimeout(
+        `https://api.gdeltproject.org/api/v2/doc/doc?query=${encodeURIComponent(gdeltQuery)}&mode=ArtList&maxrecords=18&sort=DateDesc&format=json`,
+        {},
+        2500
+      ).then((gdelt) => {
+        let count = 0;
+        for (const a of gdelt.articles ?? []) {
+          if (!a.title || !a.url) continue;
+          let date = "";
+          if (a.seendate && a.seendate.length >= 8) {
+            date = `${a.seendate.slice(0, 4)}-${a.seendate.slice(4, 6)}-${a.seendate.slice(6, 8)}`;
+          }
+          pushUnique({
+            title: stripTags(a.title),
+            url: a.url,
+            publisher: a.domain || domainOf(a.url),
+            publishedAt: date,
+            snippet: `Published by ${a.domain || domainOf(a.url)}. Click to read the original article.`,
+            imageUrl: a.socialimage && isSafeHttpUrl(a.socialimage) ? a.socialimage : void 0,
+            topic,
+            provider: "GDELT Global News"
+          });
+          count++;
+        }
+        if (count > 0) providers.push("GDELT DOC 2.0");
+      }).catch(() => {
+        gdeltCooldownUntil = Date.now() + 3 * 6e4;
+      })
+    );
+  }
+  const feeds = TOPIC_RSS_FEEDS[topic] ?? TOPIC_RSS_FEEDS.world;
+  for (const feed of feeds) {
+    tasks.push(
+      fetchTextWithTimeout(feed.url, 4500).then((xml) => {
+        const parsed = parseRssItems(xml, feed.name, topic);
+        const filtered = query ? parsed.filter(
+          (i) => i.title.toLowerCase().includes(query.toLowerCase()) || i.snippet.toLowerCase().includes(query.toLowerCase())
+        ) : parsed;
+        for (const item of filtered) pushUnique(item);
+        if (filtered.length > 0) providers.push(feed.name);
+      }).catch(() => {
+      })
+    );
+  }
+  await Promise.all(tasks);
+  const payload = { query, topic, providers: Array.from(new Set(providers)), results: results.slice(0, 24) };
+  if (payload.results.length > 0) {
+    newsCache.set(cacheKey, { expiresAt: Date.now() + 2 * 6e4, data: payload });
+  }
+  return payload;
+}
+function reconstructAbstract(inverted) {
+  if (!inverted) return "";
+  const words = [];
+  for (const [word, positions] of Object.entries(inverted)) {
+    for (const pos of positions) {
+      if (pos < 80) words[pos] = word;
+    }
+  }
+  return words.filter(Boolean).join(" ").trim();
+}
+async function searchAcademic(query, page = 1) {
+  const results = [];
+  const providers = [];
+  let openAlexOk = false;
+  await Promise.all([
+    fetchJsonWithTimeout(
+      `https://api.openalex.org/works?search=${encodeURIComponent(query)}&page=${page}&per-page=12&mailto=contact@iqraful.search`
+    ).then((data) => {
+      for (const w of data.results ?? []) {
+        const url = w.primary_location?.landing_page_url || w.doi || "";
+        if (!w.title || !isSafeHttpUrl(url)) continue;
+        results.push({
+          title: stripTags(w.title),
+          url,
+          pdfUrl: w.primary_location?.pdf_url && isSafeHttpUrl(w.primary_location.pdf_url) ? w.primary_location.pdf_url : void 0,
+          authors: (w.authorships ?? []).map((a) => a.author?.display_name ?? "").filter(Boolean).slice(0, 5),
+          year: w.publication_year,
+          venue: w.primary_location?.source?.display_name,
+          citations: w.cited_by_count,
+          abstract: reconstructAbstract(w.abstract_inverted_index),
+          doi: w.doi,
+          provider: "OpenAlex"
+        });
+      }
+      if ((data.results ?? []).length > 0) {
+        openAlexOk = true;
+        providers.push("OpenAlex");
+      }
+    }).catch(() => {
+    }),
+    fetchJsonWithTimeout(
+      `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=8&offset=${(page - 1) * 8}&mailto=contact@iqraful.search`
+    ).then((data) => {
+      for (const item of data.message?.items ?? []) {
+        const title = item.title?.[0];
+        const url = item.URL || (item.DOI ? `https://doi.org/${item.DOI}` : "");
+        if (!title || !isSafeHttpUrl(url)) continue;
+        results.push({
+          title: stripTags(title),
+          url,
+          authors: (item.author ?? []).map((a) => [a.given, a.family].filter(Boolean).join(" ")).slice(0, 5),
+          year: item.issued?.["date-parts"]?.[0]?.[0],
+          venue: item["container-title"]?.[0],
+          citations: item["is-referenced-by-count"],
+          abstract: stripTags(item.abstract ?? "").slice(0, 280),
+          doi: item.DOI,
+          provider: "Crossref"
+        });
+      }
+      if ((data.message?.items ?? []).length > 0) providers.push("Crossref");
+    }).catch(() => {
+    })
+  ]);
+  if (!openAlexOk) {
+    try {
+      const xml = await fetchTextWithTimeout(
+        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(query)}&start=${(page - 1) * 8}&max_results=8`,
+        6e3
+      );
+      const entries = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) ?? [];
+      for (const entry of entries) {
+        const title = stripTags(entry.match(/<title>([\s\S]*?)<\/title>/i)?.[1] ?? "");
+        const summary = stripTags(entry.match(/<summary>([\s\S]*?)<\/summary>/i)?.[1] ?? "");
+        const idUrl = stripTags(entry.match(/<id>([\s\S]*?)<\/id>/i)?.[1] ?? "");
+        const published = Number(stripTags(entry.match(/<published>([\s\S]*?)<\/published>/i)?.[1] ?? "").slice(0, 4)) || void 0;
+        const authors = Array.from(entry.matchAll(/<name>([\s\S]*?)<\/name>/gi)).map((m) => stripTags(m[1])).slice(0, 5);
+        const pdfUrl = idUrl.replace("/abs/", "/pdf/");
+        if (title && isSafeHttpUrl(idUrl)) {
+          results.push({
+            title,
+            url: idUrl,
+            pdfUrl: isSafeHttpUrl(pdfUrl) ? pdfUrl : void 0,
+            authors,
+            year: published,
+            venue: "arXiv Preprint",
+            abstract: summary.slice(0, 280),
+            provider: "arXiv"
+          });
+        }
+      }
+      if (entries.length > 0) providers.push("arXiv");
+    } catch {
+    }
+  }
+  return { query, page, providers, results };
+}
+async function searchBooksAndPdf(query, mode, page = 1) {
+  const results = [];
+  const providers = [];
+  if (mode === "books") {
+    try {
+      const ol = await fetchJsonWithTimeout(`https://openlibrary.org/search.json?q=${encodeURIComponent(query)}&page=${page}&limit=16`);
+      for (const d of ol.docs ?? []) {
+        if (!d.title || !d.key) continue;
+        results.push({
+          title: d.title,
+          url: `https://openlibrary.org${d.key}`,
+          authors: (d.author_name ?? []).slice(0, 4),
+          year: d.first_publish_year ? String(d.first_publish_year) : void 0,
+          isbn: d.isbn?.[0],
+          coverUrl: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-M.jpg` : void 0,
+          format: "book",
+          description: d.subject?.slice(0, 4).join(" \xB7 ") || "Cataloged in Open Library.",
+          provider: "Open Library"
+        });
+      }
+      if ((ol.docs ?? []).length > 0) providers.push("Open Library");
+    } catch {
+    }
+  }
+  if (mode === "pdf" || results.length < 6) {
+    try {
+      const xml = await fetchTextWithTimeout(
+        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(query)}&start=${(page - 1) * 10}&max_results=10`
+      );
+      const entries = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) ?? [];
+      for (const entry of entries) {
+        const title = stripTags(entry.match(/<title>([\s\S]*?)<\/title>/i)?.[1] ?? "");
+        const summary = stripTags(entry.match(/<summary>([\s\S]*?)<\/summary>/i)?.[1] ?? "");
+        const idUrl = stripTags(entry.match(/<id>([\s\S]*?)<\/id>/i)?.[1] ?? "");
+        const published = stripTags(entry.match(/<published>([\s\S]*?)<\/published>/i)?.[1] ?? "").slice(0, 4);
+        const authors = Array.from(entry.matchAll(/<name>([\s\S]*?)<\/name>/gi)).map((m) => stripTags(m[1])).slice(0, 4);
+        const pdfUrl = idUrl.replace("/abs/", "/pdf/");
+        if (title && isSafeHttpUrl(pdfUrl)) {
+          results.push({
+            title,
+            url: pdfUrl,
+            authors,
+            year: published,
+            format: "pdf",
+            description: summary.slice(0, 240),
+            provider: "arXiv PDF"
+          });
+        }
+      }
+      if (entries.length > 0) providers.push("arXiv");
+    } catch {
+    }
+  }
+  try {
+    const ia = await fetchJsonWithTimeout(
+      `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${query}) AND mediatype:texts AND format:PDF`)}&fl[]=identifier,title,creator,year,description&rows=10&page=${page}&output=json`
+    );
+    const docs = ia.response?.docs ?? [];
+    for (const d of docs) {
+      if (!d.identifier || !d.title) continue;
+      const authors = Array.isArray(d.creator) ? d.creator.slice(0, 3) : d.creator ? [d.creator] : [];
+      const desc = Array.isArray(d.description) ? d.description.join(" ") : d.description ?? "";
+      results.push({
+        title: stripTags(d.title),
+        url: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
+        authors: authors.map(stripTags),
+        year: d.year ? String(d.year) : void 0,
+        format: "pdf",
+        description: stripTags(desc).slice(0, 220) || "Public document available on Internet Archive.",
+        provider: "Internet Archive"
+      });
+    }
+    if (docs.length > 0) providers.push("Internet Archive");
+  } catch {
+  }
+  return { query, mode, page, providers, results };
+}
+async function searchMaps(query) {
+  const data = await fetchJsonWithTimeout(
+    `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=jsonv2&limit=12&addressdetails=1`
+  );
+  const results = (data ?? []).map((p) => ({
+    placeId: String(p.place_id),
+    name: p.name || p.display_name.split(",")[0],
+    displayName: p.display_name,
+    lat: Number(p.lat),
+    lon: Number(p.lon),
+    type: p.type || "place",
+    category: p.class || "location",
+    osmUrl: `https://www.openstreetmap.org/?mlat=${encodeURIComponent(p.lat)}&mlon=${encodeURIComponent(p.lon)}#map=14/${encodeURIComponent(p.lat)}/${encodeURIComponent(p.lon)}`
+  }));
+  return {
+    query,
+    providers: ["OpenStreetMap Nominatim"],
+    results
+  };
+}
+async function searchShopping(query, language = "en") {
+  const products = [];
+  const providers = [];
+  let summary = "";
+  const serpKey = process.env.SERPAPI_KEY?.trim();
+  if (serpKey) {
+    try {
+      const data = await fetchJsonWithTimeout(
+        `https://serpapi.com/search.json?engine=google_shopping&q=${encodeURIComponent(query)}&api_key=${encodeURIComponent(serpKey)}`
+      );
+      for (const item of (data.shopping_results ?? []).slice(0, 16)) {
+        const url = item.link || item.product_link || "";
+        if (!item.title || !isSafeHttpUrl(url)) continue;
+        products.push({
+          title: item.title,
+          url,
+          merchant: item.source || domainOf(url),
+          price: item.price,
+          imageUrl: item.thumbnail && isSafeHttpUrl(item.thumbnail) ? item.thumbnail : void 0,
+          description: `Sold by ${item.source || domainOf(url)}.`,
+          provider: "SerpAPI Shopping"
+        });
+      }
+      if (products.length > 0) providers.push("SerpAPI Shopping");
+    } catch {
+    }
+  }
+  if (products.length === 0 && isGeminiConfigured() && !isGeminiInQuotaCooldown()) {
+    try {
+      const grounded = await withTimeout(runGroundedShoppingSearch(query, language), 6e3);
+      summary = grounded.summary;
+      for (const c of grounded.citations) {
+        products.push({
+          title: c.title,
+          url: c.url,
+          merchant: c.domain,
+          description: "Verified retailer or product page discovered via live grounded search. Visit the merchant link for current pricing and stock.",
+          provider: "Gemini Grounded Shopping"
+        });
+      }
+      if (grounded.citations.length > 0 || summary) providers.push("Gemini Google Search Grounding");
+    } catch (err) {
+      handleGeminiError(err);
+    }
+  }
+  return {
+    query,
+    providers,
+    summary,
+    products,
+    requiresMerchantKey: !serpKey
+  };
+}
+async function getTrendingTopics() {
+  if (trendingCache && trendingCache.expiresAt > Date.now()) {
+    return trendingCache.data;
+  }
+  const trends = [];
+  const newsPreview = [];
+  const today = /* @__PURE__ */ new Date();
+  const yesterday = new Date(today.getTime() - 864e5);
+  const yyyy = yesterday.getUTCFullYear();
+  const mm = String(yesterday.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(yesterday.getUTCDate()).padStart(2, "0");
+  await Promise.all([
+    fetchJsonWithTimeout(`https://en.wikipedia.org/api/rest_v1/feed/featured/${yyyy}/${mm}/${dd}`, {}, 5e3).then((data) => {
+      const list = data.mostread?.articles ?? [];
+      for (const a of list.slice(0, 12)) {
+        const title = a.normalizedtitle || a.title?.replace(/_/g, " ") || "";
+        if (!title || title.startsWith("Main Page") || title.startsWith("Special:")) continue;
+        const url = a.content_urls?.desktop?.page;
+        trends.push({
+          title,
+          subtitle: a.description || "Most read on Wikipedia",
+          category: "web",
+          url: url && isSafeHttpUrl(url) ? url : void 0
+        });
+        if (trends.length >= 8) break;
+      }
+    }).catch(() => {
+    }),
+    searchNews({ topic: "technology" }).then((n) => {
+      newsPreview.push(...n.results.slice(0, 6));
+    }).catch(() => {
+    })
+  ]);
+  const payload = { trends, latestNews: newsPreview };
+  if (trends.length > 0 || newsPreview.length > 0) {
+    trendingCache = { expiresAt: Date.now() + 5 * 6e4, data: payload };
+  }
+  return payload;
+}
+
+// server/app.ts
+function createApp() {
+  const app2 = express2();
+  app2.set("trust proxy", 1);
+  app2.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Permissions-Policy", "microphone=(self), camera=(self), geolocation=(self)");
+    next();
+  });
+  app2.use(express2.json({ limit: "6mb" }));
+  app2.use((err, _req, res, next) => {
+    if (err && (err.type === "entity.parse.failed" || err.status === 400)) {
+      return res.status(400).json({ error: "Invalid JSON request body." });
+    }
+    return next(err);
+  });
+  const rateBuckets = /* @__PURE__ */ new Map();
+  function rateLimit(maxRequests, windowMs) {
+    return (req, res, next) => {
+      const key = `${req.ip || "unknown"}:${req.path}`;
+      const now = Date.now();
+      const bucket = rateBuckets.get(key);
+      if (!bucket || now > bucket.resetAt) {
+        rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+        return next();
+      }
+      bucket.count += 1;
+      if (bucket.count > maxRequests) {
+        return res.status(429).json({ error: "Too many requests. Please slow down and try again." });
+      }
+      return next();
+    };
+  }
+  async function maybeLogSearch(req, query, category, language, provider) {
+    try {
+      const user = await resolveUserFromToken(req.headers.authorization);
+      if (user && user.id !== "admin-console") {
+        await addSearchHistory(user.id, { query, category, language, provider });
+      }
+    } catch {
+    }
+  }
+  app2.get("/api/health", (_req, res) => {
+    const geminiHealth = getGeminiHealthStatus();
+    res.json({
+      ok: true,
+      name: "Iqraful Global AI Search Engine",
+      supabaseConfigured: isSupabaseConfigured(),
+      geminiConfigured: isGeminiConfigured(),
+      geminiStatus: geminiHealth.status,
+      geminiMessage: geminiHealth.message,
+      providers: getProvidersStatus()
+    });
+  });
+  app2.use("/api/chat", rateLimit(180, 6e4), createAnonChatRouter());
+  app2.get("/api/trending", rateLimit(40, 6e4), async (_req, res) => {
+    const start = Date.now();
+    try {
+      const data = await getTrendingTopics();
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/trending", provider: "Wikipedia+GDELT", durationMs: Date.now() - start, ok: true });
+      res.json(data);
+    } catch (err) {
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/trending", provider: "Wikipedia+GDELT", durationMs: Date.now() - start, ok: false, error: err.message });
+      res.status(502).json({ error: "Unable to fetch live trending topics right now.", trends: [], latestNews: [] });
+    }
+  });
+  app2.get("/api/search/suggest", rateLimit(120, 6e4), async (req, res) => {
+    const q = typeof req.query.q === "string" ? req.query.q.slice(0, 120) : "";
+    const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
+    if (q.trim().length < 2) return res.json({ suggestions: [] });
+    const suggestions = await searchSuggestions(q, lang);
+    res.json({ suggestions });
+  });
+  app2.get("/api/search/web", rateLimit(60, 6e4), async (req, res) => {
+    const start = Date.now();
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 300) : "";
+    if (!q) return res.status(400).json({ error: "Search query is required." });
+    const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
+    const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
+    const domainFilter = typeof req.query.domain === "string" ? req.query.domain.slice(0, 100) : void 0;
+    const rawDate = typeof req.query.date === "string" ? req.query.date : "";
+    const dateFilter = ["day", "week", "month"].includes(rawDate) ? rawDate : void 0;
+    try {
+      const data = await searchWeb({ query: q, language: lang, page, domainFilter, dateFilter });
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/web", provider: data.providers.join(", ") || "OpenWeb", durationMs: Date.now() - start, ok: true });
+      await maybeLogSearch(req, q, "web", lang, data.providers[0]);
+      res.json(data);
+    } catch (err) {
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/web", provider: "Web", durationMs: Date.now() - start, ok: false, error: err.message });
+      res.status(502).json({ error: "Web search providers are temporarily unavailable." });
+    }
+  });
+  app2.get("/api/search/images", rateLimit(60, 6e4), async (req, res) => {
+    const start = Date.now();
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 200) : "";
+    if (!q) return res.status(400).json({ error: "Search query is required." });
+    const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
+    const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
+    try {
+      const data = await searchImages(q, page);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/images", provider: data.providers.join(", ") || "Wikimedia", durationMs: Date.now() - start, ok: true });
+      await maybeLogSearch(req, q, "images", lang, data.providers[0]);
+      res.json(data);
+    } catch (err) {
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/images", provider: "Images", durationMs: Date.now() - start, ok: false, error: err.message });
+      res.status(502).json({ error: "Image search providers are temporarily unavailable." });
+    }
+  });
+  app2.get("/api/search/videos", rateLimit(60, 6e4), async (req, res) => {
+    const start = Date.now();
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 200) : "";
+    if (!q) return res.status(400).json({ error: "Search query is required." });
+    const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
+    const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
+    try {
+      const data = await searchVideos(q, page);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/videos", provider: data.providers.join(", ") || "Internet Archive", durationMs: Date.now() - start, ok: true });
+      await maybeLogSearch(req, q, "videos", lang, data.providers[0]);
+      res.json(data);
+    } catch (err) {
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/videos", provider: "Videos", durationMs: Date.now() - start, ok: false, error: err.message });
+      res.status(502).json({ error: "Video search providers are temporarily unavailable." });
+    }
+  });
+  app2.get("/api/search/news", rateLimit(60, 6e4), async (req, res) => {
+    const start = Date.now();
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 200) : "";
+    const topic = typeof req.query.topic === "string" ? req.query.topic.slice(0, 40) : "world";
+    const country = typeof req.query.country === "string" ? req.query.country.slice(0, 40) : void 0;
+    const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
+    try {
+      const data = await searchNews({ query: q, topic, country });
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/news", provider: data.providers.join(", ") || "GDELT", durationMs: Date.now() - start, ok: true });
+      if (q) await maybeLogSearch(req, q, "news", lang, data.providers[0]);
+      res.json(data);
+    } catch (err) {
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/news", provider: "News", durationMs: Date.now() - start, ok: false, error: err.message });
+      res.status(502).json({ error: "News providers are temporarily unavailable." });
+    }
+  });
+  app2.get("/api/search/academic", rateLimit(60, 6e4), async (req, res) => {
+    const start = Date.now();
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 250) : "";
+    if (!q) return res.status(400).json({ error: "Search query is required." });
+    const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
+    const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
+    try {
+      const data = await searchAcademic(q, page);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/academic", provider: data.providers.join(", ") || "OpenAlex", durationMs: Date.now() - start, ok: true });
+      await maybeLogSearch(req, q, "academic", lang, data.providers[0]);
+      res.json(data);
+    } catch (err) {
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/academic", provider: "Academic", durationMs: Date.now() - start, ok: false, error: err.message });
+      res.status(502).json({ error: "Academic search providers are temporarily unavailable." });
+    }
+  });
+  app2.get("/api/search/books", rateLimit(60, 6e4), async (req, res) => {
+    const start = Date.now();
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 250) : "";
+    if (!q) return res.status(400).json({ error: "Search query is required." });
+    const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
+    const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
+    try {
+      const data = await searchBooksAndPdf(q, "books", page);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/books", provider: data.providers.join(", ") || "Open Library", durationMs: Date.now() - start, ok: true });
+      await maybeLogSearch(req, q, "books", lang, data.providers[0]);
+      res.json(data);
+    } catch (err) {
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/books", provider: "Books", durationMs: Date.now() - start, ok: false, error: err.message });
+      res.status(502).json({ error: "Books search providers are temporarily unavailable." });
+    }
+  });
+  app2.get("/api/search/pdf", rateLimit(60, 6e4), async (req, res) => {
+    const start = Date.now();
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 250) : "";
+    if (!q) return res.status(400).json({ error: "Search query is required." });
+    const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
+    const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
+    try {
+      const data = await searchBooksAndPdf(q, "pdf", page);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/pdf", provider: data.providers.join(", ") || "arXiv", durationMs: Date.now() - start, ok: true });
+      await maybeLogSearch(req, q, "pdf", lang, data.providers[0]);
+      res.json(data);
+    } catch (err) {
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/pdf", provider: "PDF", durationMs: Date.now() - start, ok: false, error: err.message });
+      res.status(502).json({ error: "PDF search providers are temporarily unavailable." });
+    }
+  });
+  app2.get("/api/search/maps", rateLimit(40, 6e4), async (req, res) => {
+    const start = Date.now();
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 200) : "";
+    if (!q) return res.status(400).json({ error: "Location query is required." });
+    const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
+    try {
+      const data = await searchMaps(q);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/maps", provider: "Nominatim", durationMs: Date.now() - start, ok: true });
+      await maybeLogSearch(req, q, "maps", lang, "OpenStreetMap Nominatim");
+      res.json(data);
+    } catch (err) {
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/maps", provider: "Nominatim", durationMs: Date.now() - start, ok: false, error: err.message });
+      res.status(502).json({ error: "Map geocoding service is temporarily unavailable." });
+    }
+  });
+  app2.get("/api/search/shopping", rateLimit(40, 6e4), async (req, res) => {
+    const start = Date.now();
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 200) : "";
+    if (!q) return res.status(400).json({ error: "Product query is required." });
+    const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
+    try {
+      const data = await searchShopping(q, lang);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/shopping", provider: data.providers.join(", ") || "Shopping", durationMs: Date.now() - start, ok: true });
+      await maybeLogSearch(req, q, "shopping", lang, data.providers[0]);
+      res.json(data);
+    } catch (err) {
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/shopping", provider: "Shopping", durationMs: Date.now() - start, ok: false, error: err.message });
+      res.status(502).json({ error: "Shopping search is temporarily unavailable." });
+    }
+  });
+  const aiSearchSchema = z2.object({
+    query: z2.string().min(1).max(2e3),
+    mode: z2.enum(["overview", "deep", "summarize", "factcheck", "translate", "compare", "writing"]).default("overview"),
+    language: z2.enum(["en", "bn", "ar", "hi", "ur"]).default("en"),
+    conversationId: z2.string().optional(),
+    targetUrl: z2.string().optional(),
+    history: z2.array(
+      z2.object({
+        role: z2.enum(["user", "assistant"]),
+        content: z2.string().max(4e3)
+      })
+    ).max(10).optional()
+  });
+  app2.post("/api/ai/search", rateLimit(30, 6e4), async (req, res) => {
+    const start = Date.now();
+    const parsed = aiSearchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid AI search request." });
+    }
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({
+        error: "AI Search requires GEMINI_API_KEY configured on the server."
+      });
+    }
+    if (parsed.data.targetUrl && !isSafeHttpUrl(parsed.data.targetUrl)) {
+      return res.status(400).json({ error: "Invalid target URL protocol." });
+    }
+    try {
+      const result = await runAiSearch(parsed.data);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/search", provider: "Gemini", durationMs: Date.now() - start, ok: true });
+      let savedConversationId = parsed.data.conversationId;
+      const user = await resolveUserFromToken(req.headers.authorization);
+      if (user && user.id !== "admin-console") {
+        await addSearchHistory(user.id, {
+          query: parsed.data.query.slice(0, 300),
+          category: "ai",
+          language: parsed.data.language,
+          provider: result.model
+        });
+        savedConversationId = await saveAiConversation(user.id, {
+          conversationId: parsed.data.conversationId,
+          title: parsed.data.query.slice(0, 120),
+          mode: parsed.data.mode,
+          language: parsed.data.language,
+          userMessage: parsed.data.query,
+          assistantMessage: result.answer,
+          citations: result.citations,
+          modelName: result.model
+        });
+      }
+      res.json({ ...result, conversationId: savedConversationId });
+    } catch (err) {
+      const mapped = handleGeminiError(err);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/search", provider: "Gemini", durationMs: Date.now() - start, ok: false, error: mapped.message });
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+  const visionSchema = z2.object({
+    imageBase64: z2.string().min(20).max(5e6),
+    mimeType: z2.enum(["image/jpeg", "image/png", "image/webp"]),
+    prompt: z2.string().max(600).optional(),
+    language: z2.enum(["en", "bn", "ar", "hi", "ur"]).default("en")
+  });
+  app2.post("/api/ai/vision", rateLimit(20, 6e4), async (req, res) => {
+    const start = Date.now();
+    const parsed = visionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Please upload a valid PNG, JPEG, or WebP image (under ~3.5MB)." });
+    }
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({
+        error: "Visual search requires GEMINI_API_KEY configured on the server."
+      });
+    }
+    try {
+      const result = await runVisionSearch(parsed.data);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs: Date.now() - start, ok: true });
+      res.json(result);
+    } catch (err) {
+      const mapped = handleGeminiError(err);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs: Date.now() - start, ok: false, error: mapped.message });
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+  app2.get("/api/pdf/proxy", rateLimit(30, 6e4), async (req, res) => {
+    const start = Date.now();
+    const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+    if (!rawUrl || !isSafeHttpUrl(rawUrl) || rawUrl.length > 1500) {
+      return res.status(400).json({ error: "Please provide a valid http or https PDF URL." });
+    }
+    try {
+      const { buffer, resolvedUrl, filename } = await fetchVerifiedPdfBuffer(rawUrl);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/pdf/proxy", provider: "PDF Proxy", durationMs: Date.now() - start, ok: true });
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `inline; filename="${filename}"`);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Cache-Control", "private, max-age=300");
+      res.setHeader("X-Resolved-Pdf-Url", resolvedUrl);
+      res.setHeader("Content-Length", String(buffer.length));
+      return res.send(buffer);
+    } catch (err) {
+      const message = err.message || "Unable to load PDF document.";
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/pdf/proxy", provider: "PDF Proxy", durationMs: Date.now() - start, ok: false, error: message });
+      const status = message.includes("not permitted") ? 403 : message.includes("exceeds") ? 413 : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+  const summarizeDocSchema = z2.object({
+    title: z2.string().min(1).max(400),
+    text: z2.string().min(40).max(32e3),
+    authors: z2.array(z2.string().max(150)).max(12).optional(),
+    year: z2.string().max(20).optional(),
+    sourceUrl: z2.string().max(1e3).optional(),
+    style: z2.enum(["executive", "takeaways", "methods", "bullets", "simple"]).default("executive"),
+    language: z2.enum(["en", "bn", "ar", "hi", "ur"]).default("en")
+  });
+  app2.post("/api/ai/summarize-document", rateLimit(20, 6e4), async (req, res) => {
+    const start = Date.now();
+    const parsed = summarizeDocSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Please provide at least a short excerpt of extracted document text to summarize." });
+    }
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({ error: "Document summarization requires GEMINI_API_KEY configured on the server." });
+    }
+    if (parsed.data.sourceUrl && !isSafeHttpUrl(parsed.data.sourceUrl)) {
+      return res.status(400).json({ error: "Invalid source URL." });
+    }
+    try {
+      const result = await runDocumentSummary(parsed.data);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/summarize-document", provider: "Gemini Summary", durationMs: Date.now() - start, ok: true });
+      return res.json(result);
+    } catch (err) {
+      const mapped = handleGeminiError(err);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/summarize-document", provider: "Gemini Summary", durationMs: Date.now() - start, ok: false, error: mapped.message });
+      return res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+  const feedbackSchema = z2.object({
+    query: z2.string().min(1).max(500),
+    category: z2.string().min(1).max(40),
+    rating: z2.enum(["helpful", "not_helpful"]),
+    comment: z2.string().max(1e3).optional()
+  });
+  app2.post("/api/feedback", rateLimit(20, 6e4), async (req, res) => {
+    const parsed = feedbackSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Invalid feedback submission." });
+    const user = await resolveUserFromToken(req.headers.authorization);
+    const entry = await addFeedback({
+      userId: user && user.id !== "admin-console" ? user.id : null,
+      ...parsed.data
+    });
+    res.status(201).json({ ok: true, entry });
+  });
+  const registerSchema = z2.object({
+    email: z2.string().email().max(200),
+    password: z2.string().min(8).max(128),
+    displayName: z2.string().min(1).max(100)
+  });
+  app2.post("/api/auth/register", rateLimit(15, 6e4), async (req, res) => {
+    const parsed = registerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Please provide a valid name, email, and password (8+ characters)." });
+    }
+    try {
+      const result = await registerUser(parsed.data);
+      res.status(201).json({ ...result, storageMode: isSupabaseConfigured() ? "supabase" : "preview" });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+  const loginSchema = z2.object({
+    email: z2.string().email().max(200),
+    password: z2.string().min(1).max(128)
+  });
+  app2.post("/api/auth/login", rateLimit(20, 6e4), async (req, res) => {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Please enter a valid email and password." });
+    }
+    try {
+      const result = await loginUser(parsed.data);
+      res.json({ ...result, storageMode: isSupabaseConfigured() ? "supabase" : "preview" });
+    } catch (err) {
+      res.status(401).json({ error: err.message });
+    }
+  });
+  app2.post("/api/auth/logout", (req, res) => {
+    revokeBearerToken(req.headers.authorization);
+    res.json({ ok: true });
+  });
+  app2.post("/api/auth/forgot-password", rateLimit(10, 6e4), async (req, res) => {
+    const parsed = z2.object({ email: z2.string().email().max(200) }).safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Please enter a valid email address." });
+    }
+    try {
+      const redirectBase = process.env.APP_URL?.trim();
+      const result = await requestPasswordReset(parsed.data.email, redirectBase || void 0);
+      if (!result.ok) {
+        return res.status(503).json({ error: result.message });
+      }
+      return res.json(result);
+    } catch (err) {
+      return res.status(400).json({ error: err.message || "Unable to send recovery email." });
+    }
+  });
+  app2.get("/api/auth/me", async (req, res) => {
+    const user = await resolveUserFromToken(req.headers.authorization);
+    if (!user) return res.status(401).json({ error: "Not signed in." });
+    res.json({ user, storageMode: isSupabaseConfigured() ? "supabase" : "preview" });
+  });
+  app2.get("/api/dashboard", async (req, res) => {
+    const user = await resolveUserFromToken(req.headers.authorization);
+    if (!user || user.id === "admin-console") {
+      return res.status(401).json({ error: "Please sign in to access your dashboard." });
+    }
+    try {
+      const data = await getUserDashboardData(user.id);
+      res.json({ user, storageMode: isSupabaseConfigured() ? "supabase" : "preview", ...data });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  app2.delete("/api/dashboard/history", async (req, res) => {
+    const user = await resolveUserFromToken(req.headers.authorization);
+    if (!user || user.id === "admin-console") return res.status(401).json({ error: "Unauthorized" });
+    await clearSearchHistory(user.id);
+    res.json({ ok: true });
+  });
+  const savedSearchSchema = z2.object({
+    label: z2.string().min(1).max(200),
+    query: z2.string().min(1).max(500),
+    category: z2.string().min(1).max(40)
+  });
+  app2.post("/api/dashboard/saved", async (req, res) => {
+    const user = await resolveUserFromToken(req.headers.authorization);
+    if (!user || user.id === "admin-console") return res.status(401).json({ error: "Please sign in to save searches." });
+    const parsed = savedSearchSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Invalid saved search." });
+    const item = await addSavedSearch(user.id, parsed.data);
+    res.status(201).json({ item });
+  });
+  app2.delete("/api/dashboard/saved/:id", async (req, res) => {
+    const user = await resolveUserFromToken(req.headers.authorization);
+    if (!user || user.id === "admin-console") return res.status(401).json({ error: "Unauthorized" });
+    await deleteSavedSearch(user.id, req.params.id);
+    res.json({ ok: true });
+  });
+  const bookmarkSchema = z2.object({
+    title: z2.string().min(1).max(300),
+    url: z2.string().url().max(1e3),
+    snippet: z2.string().max(1e3).optional(),
+    category: z2.string().max(40).optional(),
+    sourceName: z2.string().max(120).optional()
+  });
+  app2.post("/api/dashboard/bookmarks", async (req, res) => {
+    const user = await resolveUserFromToken(req.headers.authorization);
+    if (!user || user.id === "admin-console") return res.status(401).json({ error: "Please sign in to bookmark results." });
+    const parsed = bookmarkSchema.safeParse(req.body);
+    if (!parsed.success || !isSafeHttpUrl(parsed.data.url)) {
+      return res.status(400).json({ error: "Invalid bookmark URL." });
+    }
+    const item = await addBookmark(user.id, parsed.data);
+    res.status(201).json({ item });
+  });
+  app2.delete("/api/dashboard/bookmarks/:id", async (req, res) => {
+    const user = await resolveUserFromToken(req.headers.authorization);
+    if (!user || user.id === "admin-console") return res.status(401).json({ error: "Unauthorized" });
+    await deleteBookmark(user.id, req.params.id);
+    res.json({ ok: true });
+  });
+  const prefsSchema = z2.object({
+    displayName: z2.string().min(1).max(100).optional(),
+    theme: z2.enum(["dark", "light"]).optional(),
+    language: z2.enum(["en", "bn", "ar", "hi", "ur"]).optional(),
+    safeSearch: z2.boolean().optional(),
+    resultsPerPage: z2.number().int().min(6).max(50).optional(),
+    defaultAiMode: z2.enum(["overview", "deep", "summarize", "factcheck", "translate", "compare", "writing"]).optional()
+  });
+  app2.put("/api/dashboard/preferences", async (req, res) => {
+    const user = await resolveUserFromToken(req.headers.authorization);
+    if (!user || user.id === "admin-console") return res.status(401).json({ error: "Unauthorized" });
+    const parsed = prefsSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Invalid preferences payload." });
+    const { displayName, ...prefs } = parsed.data;
+    await updateUserPreferences(user.id, prefs, displayName);
+    res.json({ ok: true });
+  });
+  app2.get("/api/admin/status", (_req, res) => {
+    res.json(getAdminSetupStatus());
+  });
+  app2.post("/api/admin/claim", rateLimit(10, 6e4), (req, res) => {
+    const parsed = z2.object({ passcode: z2.string().min(8).max(128) }).safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Choose an admin passcode of at least 8 characters." });
+    }
+    const claimed = claimInitialAdminPasscode(parsed.data.passcode);
+    if (!claimed) {
+      return res.status(403).json({ error: "Admin passcode is already configured." });
+    }
+    res.json({ ok: true, token: createAdminSessionToken() });
+  });
+  app2.post("/api/admin/login", rateLimit(10, 6e4), (req, res) => {
+    const parsed = z2.object({ passcode: z2.string().min(1).max(128) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Enter the admin passcode." });
+    if (!verifyAdminPasscode(parsed.data.passcode)) {
+      return res.status(401).json({ error: "Incorrect admin passcode." });
+    }
+    res.json({ ok: true, token: createAdminSessionToken() });
+  });
+  app2.get("/api/admin/overview", async (req, res) => {
+    const user = await resolveUserFromToken(req.headers.authorization);
+    const adminTokenOk = isAdminTokenValid(req.headers.authorization);
+    if (!adminTokenOk && user?.role !== "admin") {
+      return res.status(403).json({ error: "Admin authorization required." });
+    }
+    const overview = await getAdminOverview();
+    res.json({
+      ...overview,
+      providers: getProvidersStatus(),
+      setup: getAdminSetupStatus()
+    });
+  });
+  app2.patch("/api/admin/feedback/:id", async (req, res) => {
+    const user = await resolveUserFromToken(req.headers.authorization);
+    if (!isAdminTokenValid(req.headers.authorization) && user?.role !== "admin") {
+      return res.status(403).json({ error: "Admin authorization required." });
+    }
+    const parsed = z2.object({ status: z2.enum(["open", "reviewed", "resolved"]) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Invalid status." });
+    await updateFeedbackStatus(req.params.id, parsed.data.status);
+    res.json({ ok: true });
+  });
+  return app2;
+}
+var app = createApp();
+var app_default = app;
+export {
+  createApp,
+  app_default as default
+};
