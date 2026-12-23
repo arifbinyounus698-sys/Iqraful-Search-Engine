@@ -1,0 +1,6 @@
+{
+  "name": "Iqraful — Global AI Search Engine",
+  "description": "Search Beyond Boundaries. Explore the World with the Power of AI — real web, image, video, news, academic, books, PDF, maps, shopping, and grounded AI search.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
