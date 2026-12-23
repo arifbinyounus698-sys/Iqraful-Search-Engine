@@ -63,6 +63,14 @@ export function createApp() {
     next();
   });
 
+  // Never allow CDNs/proxies (e.g., Cloudflare) to cache dynamic or authenticated API responses
+  app.use("/api", (_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Vary", "Authorization");
+    next();
+  });
+
   app.use(express.json({ limit: "6mb" }));
   app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Response, next: NextFunction) => {
     if (err && (err.type === "entity.parse.failed" || err.status === 400)) {

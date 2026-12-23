@@ -3297,6 +3297,12 @@ function createApp() {
     res.setHeader("Permissions-Policy", "microphone=(self), camera=(self), geolocation=(self)");
     next();
   });
+  app3.use("/api", (_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Vary", "Authorization");
+    next();
+  });
   app3.use(express2.json({ limit: "6mb" }));
   app3.use((err, _req, res, next) => {
     if (err && (err.type === "entity.parse.failed" || err.status === 400)) {
