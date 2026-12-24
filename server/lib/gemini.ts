@@ -154,7 +154,7 @@ export type AiMode =
   | "compare"
   | "writing";
 
-function buildSystemInstruction(mode: AiMode, language: string): string {
+export function buildSystemInstruction(mode: AiMode, language: string): string {
   const langName = LANG_NAMES[language] ?? "English";
   const base = [
     `You are Iqraful AI, the research and synthesis engine of Iqraful Global AI Search.`,
@@ -190,6 +190,7 @@ export async function runAiSearch(params: {
   language?: string;
   history?: Array<{ role: "user" | "assistant"; content: string }>;
   targetUrl?: string;
+  timeoutMs?: number;
 }) {
   if (isGeminiInQuotaCooldown()) {
     throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
@@ -222,14 +223,26 @@ export async function runAiSearch(params: {
         ]
       : promptText;
 
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    input,
-    system_instruction: systemInstruction,
-    tools,
-    generation_config: mode === "deep" ? { thinking_level: "high" } : { thinking_level: "low" },
-    store: false,
-  });
+  const ac = new AbortController();
+  const timeoutMs = params.timeoutMs ?? 12_000;
+  const timer = setTimeout(() => ac.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        input,
+        system_instruction: systemInstruction,
+        tools,
+        generation_config: mode === "deep" ? { thinking_level: "high" } : { thinking_level: "low" },
+        store: false,
+      },
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   quotaCooldownUntil = 0;
   lastGeminiError = null;
 
@@ -260,24 +273,34 @@ export async function runVisionSearch(params: {
     ? `${params.prompt.trim()}\n\nAlso identify key objects, landmarks, text, or concepts in this image and search the web for verified information about them.`
     : "Identify what is shown in this image (objects, landmarks, text, species, or products), provide a clear explanation, list 3 suggested web search queries, and include verified web references where available.";
 
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    input: [
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("Timeout after 14000ms")), 14_000);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
       {
-        type: "image",
-        mime_type: params.mimeType,
-        data: params.imageBase64,
+        model: GEMINI_MODEL,
+        input: [
+          {
+            type: "image",
+            mime_type: params.mimeType,
+            data: params.imageBase64,
+          },
+          {
+            type: "text",
+            text: userPrompt,
+          },
+        ],
+        system_instruction: `You are Iqraful Visual Search. Respond in ${langName}. Be truthful about what you can and cannot identify visually. Never invent brands, prices, or identities.`,
+        tools: [{ type: "google_search" }],
+        generation_config: { thinking_level: "low" },
+        store: false,
       },
-      {
-        type: "text",
-        text: userPrompt,
-      },
-    ],
-    system_instruction: `You are Iqraful Visual Search. Respond in ${langName}. Be truthful about what you can and cannot identify visually. Never invent brands, prices, or identities.`,
-    tools: [{ type: "google_search" }],
-    generation_config: { thinking_level: "low" },
-    store: false,
-  });
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   quotaCooldownUntil = 0;
   lastGeminiError = null;
 
@@ -294,13 +317,23 @@ export async function runGroundedWebSearch(query: string, language = "en") {
   }
   const ai = getGeminiClient();
   const langName = LANG_NAMES[language] ?? "English";
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    input: `Search the web for: "${query}". Provide a concise 2-sentence factual overview in ${langName} based strictly on grounded web results.`,
-    tools: [{ type: "google_search" }],
-    generation_config: { thinking_level: "minimal" },
-    store: false,
-  });
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("Timeout after 6000ms")), 6_000);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        input: `Search the web for: "${query}". Provide a concise 2-sentence factual overview in ${langName} based strictly on grounded web results.`,
+        tools: [{ type: "google_search" }],
+        generation_config: { thinking_level: "minimal" },
+        store: false,
+      },
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   quotaCooldownUntil = 0;
   lastGeminiError = null;
 
@@ -325,6 +358,7 @@ export async function runDocumentSummary(params: {
   sourceUrl?: string;
   style?: DocumentSummaryStyle;
   language?: string;
+  timeoutMs?: number;
 }) {
   if (isGeminiInQuotaCooldown()) {
     throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
@@ -355,13 +389,24 @@ export async function runDocumentSummary(params: {
     .filter(Boolean)
     .join("\n");
 
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    input: `${metaLines}\n\nExtracted Document Text:\n"""\n${trimmedText}\n"""\n\nPlease summarize strictly based on the extracted text above.`,
-    system_instruction: `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided document text. Never fabricate citations, figures, or conclusions not present in the excerpt. If the excerpt is partial (e.g., first pages only), transparently mention that the summary covers the provided portion.\n\nStyle: ${styleInstructions[style]}`,
-    generation_config: { thinking_level: "low" },
-    store: false,
-  });
+  const ac = new AbortController();
+  const timeoutMs = params.timeoutMs ?? 12_000;
+  const timer = setTimeout(() => ac.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        input: `${metaLines}\n\nExtracted Document Text:\n"""\n${trimmedText}\n"""\n\nPlease summarize strictly based on the extracted text above.`,
+        system_instruction: `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided document text. Never fabricate citations, figures, or conclusions not present in the excerpt. If the excerpt is partial (e.g., first pages only), transparently mention that the summary covers the provided portion.\n\nStyle: ${styleInstructions[style]}`,
+        generation_config: { thinking_level: "low" },
+        store: false,
+      },
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   quotaCooldownUntil = 0;
   lastGeminiError = null;
 
@@ -379,13 +424,23 @@ export async function runGroundedShoppingSearch(query: string, language = "en") 
   }
   const ai = getGeminiClient();
   const langName = LANG_NAMES[language] ?? "English";
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    input: `Search the live web for real products matching: "${query}". Respond in ${langName}. List real, currently available product names, official or major retailers, and verified guidance without inventing prices, ratings, or stock counts. If an exact live price is not verified in search results, omit it.`,
-    tools: [{ type: "google_search" }],
-    generation_config: { thinking_level: "low" },
-    store: false,
-  });
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("Timeout after 6000ms")), 6_000);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        input: `Search the live web for real products matching: "${query}". Respond in ${langName}. List real, currently available product names, official or major retailers, and verified guidance without inventing prices, ratings, or stock counts. If an exact live price is not verified in search results, omit it.`,
+        tools: [{ type: "google_search" }],
+        generation_config: { thinking_level: "low" },
+        store: false,
+      },
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   quotaCooldownUntil = 0;
   lastGeminiError = null;
 

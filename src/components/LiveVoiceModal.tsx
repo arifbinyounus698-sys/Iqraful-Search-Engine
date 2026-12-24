@@ -288,6 +288,26 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
 
     micStreamRef.current = stream;
 
+    // 1. Mint a single-use, short-lived ephemeral token on the server (never exposes GEMINI_API_KEY)
+    let sessionGrant: {
+      token: string;
+      wsEndpoint: string;
+      model: string;
+      voiceName: string;
+      language: string;
+    };
+    try {
+      sessionGrant = await apiFetch("/api/live/token", {
+        method: "POST",
+        body: JSON.stringify({ voiceName: selectedVoice, language }),
+      });
+    } catch (err) {
+      cleanupSession();
+      setStatus("error");
+      setErrorMsg((err as Error).message || "Unable to create a secure Live Voice session token.");
+      return;
+    }
+
     try {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const inputCtx = new AudioCtx({ sampleRate: 16000 });
@@ -299,65 +319,101 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
       if (inputCtx.state === "suspended") await inputCtx.resume();
       if (outputCtx.state === "suspended") await outputCtx.resume();
 
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${proto}//${window.location.host}/ws/live?voice=${encodeURIComponent(selectedVoice)}&lang=${encodeURIComponent(language)}`;
+      // 2. Connect directly to Gemini Live API using the constrained single-use ephemeral token
+      const wsUrl = `${sessionGrant.wsEndpoint}?access_token=${encodeURIComponent(sessionGrant.token)}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       let opened = false;
-      ws.onmessage = (event) => {
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            setup: {
+              model: `models/${sessionGrant.model}`,
+            },
+          })
+        );
+      };
+
+      ws.onmessage = async (event) => {
         try {
-          const msg = JSON.parse(String(event.data)) as {
-            type?: string;
-            data?: string;
-            text?: string;
-            message?: string;
+          const rawText =
+            typeof event.data === "string"
+              ? event.data
+              : event.data instanceof Blob
+                ? await event.data.text()
+                : String(event.data);
+          const msg = JSON.parse(rawText) as {
+            setupComplete?: Record<string, unknown>;
+            serverContent?: {
+              inputTranscription?: { text?: string };
+              outputTranscription?: { text?: string };
+              interrupted?: boolean;
+              turnComplete?: boolean;
+              modelTurn?: {
+                parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }>;
+              };
+            };
+            error?: { message?: string };
           };
-          if (msg.type === "ready") {
+
+          if (msg.setupComplete) {
             opened = true;
             connectedRef.current = true;
             setStatus("connected");
-          } else if (msg.type === "audio" && msg.data) {
-            schedulePcm24kPlayback(msg.data);
-          } else if (msg.type === "inputTranscript" && msg.text) {
-            appendTranscript("user", msg.text);
-          } else if (msg.type === "outputTranscript" && msg.text) {
-            appendTranscript("assistant", msg.text);
-          } else if (msg.type === "interrupted") {
-            stopPlaybackQueue();
-          } else if (msg.type === "error") {
-            setErrorMsg(msg.message || "Live voice conversation encountered an error.");
+            return;
+          }
+
+          if (msg.error?.message) {
+            setErrorMsg(msg.error.message);
             setStatus("error");
             cleanupSession();
-          } else if (msg.type === "closed") {
-            if (connectedRef.current) {
-              setStatus("idle");
-              cleanupSession();
+            return;
+          }
+
+          const content = msg.serverContent;
+          if (!content) return;
+
+          if (content.inputTranscription?.text) {
+            appendTranscript("user", content.inputTranscription.text);
+          }
+          if (content.outputTranscription?.text) {
+            appendTranscript("assistant", content.outputTranscription.text);
+          }
+          for (const part of content.modelTurn?.parts ?? []) {
+            if (part.inlineData?.data) {
+              schedulePcm24kPlayback(part.inlineData.data);
             }
           }
+          if (content.interrupted) {
+            stopPlaybackQueue();
+          }
         } catch {
-          // Ignore invalid JSON frame
+          // Ignore malformed frame
         }
       };
 
       ws.onerror = () => {
         setErrorMsg(
           opened
-            ? "Voice connection was interrupted. Please try reconnecting."
-            : "Live voice streaming requires the full-stack Node server (it is unavailable on static serverless hosts)."
+            ? "Voice connection was interrupted. Tap Start Voice Conversation to reconnect."
+            : "Unable to establish a live voice connection right now. Please try again."
         );
         setStatus("error");
         cleanupSession();
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (connectedRef.current) {
           setStatus("idle");
           cleanupSession();
         } else if (!opened) {
           setStatus((curr) => (curr === "connecting" ? "error" : curr));
           setErrorMsg((curr) =>
-            curr || "Unable to establish a live voice connection. Please verify the server is running and try again."
+            curr ||
+            (ev.reason
+              ? `Live Voice session closed: ${ev.reason}`
+              : "Live Voice session could not be established. Check Gemini API quota or try again.")
           );
           cleanupSession();
         }
@@ -380,7 +436,6 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
           return;
         }
 
-        // Compute real RMS mic energy for the pulsing ring
         let sumSq = 0;
         for (let i = 0; i < channel.length; i += 4) {
           sumSq += channel[i] * channel[i];
@@ -389,7 +444,16 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
         setInputLevel(Math.min(1, rms * 5));
 
         const base64 = float32ToPcm16Base64(channel, inputCtx.sampleRate, 16000);
-        wsRef.current.send(JSON.stringify({ type: "audio", audio: base64 }));
+        wsRef.current.send(
+          JSON.stringify({
+            realtimeInput: {
+              audio: {
+                data: base64,
+                mimeType: "audio/pcm;rate=16000",
+              },
+            },
+          })
+        );
       };
     } catch {
       cleanupSession();
@@ -407,7 +471,7 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
     e.preventDefault();
     const cleaned = textDraft.trim();
     if (!cleaned || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN || !connectedRef.current) return;
-    wsRef.current.send(JSON.stringify({ type: "text", text: cleaned }));
+    wsRef.current.send(JSON.stringify({ realtimeInput: { text: cleaned } }));
     appendTranscript("user", cleaned);
     setTextDraft("");
   };

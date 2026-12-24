@@ -1,0 +1,997 @@
+import {
+  GEMINI_MODEL,
+  buildSystemInstruction,
+  isGeminiConfigured,
+  isSafeHttpUrl,
+  runAiSearch,
+  runDocumentSummary,
+  type AiMode,
+  type Citation,
+  type DocumentSummaryStyle,
+} from "./gemini.ts";
+
+export type AiProviderId = "gemini" | "groq" | "openrouter";
+
+export type ProviderHealthState =
+  | "unconfigured"
+  | "unknown"
+  | "healthy"
+  | "rate_limited"
+  | "quota_exhausted"
+  | "auth_error"
+  | "unavailable";
+
+interface ProviderRuntime {
+  configured: () => boolean;
+  state: ProviderHealthState;
+  consecutiveFailures: number;
+  cooldownUntil: number;
+  lastCheckedAt: string | null;
+  lastSuccessAt: string | null;
+  lastLatencyMs: number | null;
+  lastError: string | null;
+  activeModel: string | null;
+}
+
+const DEFAULT_ORDER: AiProviderId[] = ["gemini", "groq", "openrouter"];
+const GLOBAL_AI_BUDGET_MS = 24_000; // Leaves 6s safety buffer before Vercel's 30s maxDuration
+const PROVIDER_TIMEOUT_MS: Record<AiProviderId, number> = {
+  gemini: 11_000,
+  groq: 8_500,
+  openrouter: 9_500,
+};
+
+const LANG_NAMES: Record<string, string> = {
+  en: "English",
+  bn: "Bengali (বাংলা)",
+  ar: "Arabic (العربية)",
+  hi: "Hindi (हिन्दी)",
+  ur: "Urdu (اردو)",
+};
+
+const PROVIDER_LABELS: Record<AiProviderId, string> = {
+  gemini: "Gemini",
+  groq: "Groq",
+  openrouter: "OpenRouter",
+};
+
+const runtimeState: Record<AiProviderId, ProviderRuntime> = {
+  gemini: {
+    configured: () => isGeminiConfigured(),
+    state: "unknown",
+    consecutiveFailures: 0,
+    cooldownUntil: 0,
+    lastCheckedAt: null,
+    lastSuccessAt: null,
+    lastLatencyMs: null,
+    lastError: null,
+    activeModel: GEMINI_MODEL,
+  },
+  groq: {
+    configured: () => Boolean(process.env.GROQ_API_KEY?.trim()),
+    state: "unknown",
+    consecutiveFailures: 0,
+    cooldownUntil: 0,
+    lastCheckedAt: null,
+    lastSuccessAt: null,
+    lastLatencyMs: null,
+    lastError: null,
+    activeModel: null,
+  },
+  openrouter: {
+    configured: () => Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+    state: "unknown",
+    consecutiveFailures: 0,
+    cooldownUntil: 0,
+    lastCheckedAt: null,
+    lastSuccessAt: null,
+    lastLatencyMs: null,
+    lastError: null,
+    activeModel: null,
+  },
+};
+
+// Dynamic model list caches (10-minute TTL so we never rely on stale IDs)
+const MODEL_CACHE_TTL_MS = 10 * 60_000;
+let groqModelsCache: { expiresAt: number; models: string[] } | null = null;
+let openRouterFreeCache: { expiresAt: number; models: string[] } | null = null;
+
+// Preferred Groq production text model ranking (verified against live /models endpoint)
+const GROQ_PREFERRED_MODELS = [
+  "openai/gpt-oss-120b",
+  "llama-3.3-70b-versatile",
+  "qwen/qwen3-32b",
+  "qwen/qwen3.8-27b",
+  "openai/gpt-oss-20b",
+  "llama-3.1-8b-instant",
+];
+
+// Preferred OpenRouter free model ranking (verified against live openrouter.ai/api/v1/models)
+const OPENROUTER_PREFERRED_FREE = [
+  "openrouter/free",
+  "google/gemma-4-31b-it:free",
+  "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "google/gemma-4-26b-a4b-it:free",
+  "z-ai/glm-5.3:free",
+];
+
+function domainOf(urlStr: string): string {
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    return parsed.hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+export function getAiProviderOrder(): AiProviderId[] {
+  const raw = process.env.AI_PROVIDER_ORDER?.trim();
+  if (!raw) return [...DEFAULT_ORDER];
+  const parsed = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((s): s is AiProviderId => s === "gemini" || s === "groq" || s === "openrouter");
+  if (parsed.length === 0) return [...DEFAULT_ORDER];
+  // Deduplicate while preserving order; append any missing known provider only if explicitly omitted? Keep explicit order first, append remaining only if not excluded.
+  const unique = Array.from(new Set(parsed));
+  for (const id of DEFAULT_ORDER) {
+    if (!unique.includes(id)) unique.push(id);
+  }
+  return unique;
+}
+
+function isCircuitOpen(id: AiProviderId): boolean {
+  const st = runtimeState[id];
+  return st.cooldownUntil > Date.now();
+}
+
+function markSuccess(id: AiProviderId, model: string, latencyMs: number) {
+  const st = runtimeState[id];
+  const nowIso = new Date().toISOString();
+  st.state = "healthy";
+  st.consecutiveFailures = 0;
+  st.cooldownUntil = 0;
+  st.lastCheckedAt = nowIso;
+  st.lastSuccessAt = nowIso;
+  st.lastLatencyMs = latencyMs;
+  st.lastError = null;
+  st.activeModel = model;
+}
+
+interface ClassifiedError {
+  httpStatus: number;
+  category: "rate_limit" | "quota" | "auth" | "bad_request" | "timeout" | "server" | "unknown";
+  retryAfterMs?: number;
+  retryableSameProvider: boolean;
+  failover: boolean;
+  summary: string;
+}
+
+function parseRetryAfterMs(headerVal: string | null | undefined): number | undefined {
+  if (!headerVal) return undefined;
+  const numeric = Number(headerVal.trim());
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return Math.min(numeric * 1000, 10 * 60_000);
+  }
+  const dateMs = Date.parse(headerVal);
+  if (Number.isFinite(dateMs) && dateMs > Date.now()) {
+    return Math.min(dateMs - Date.now(), 10 * 60_000);
+  }
+  return undefined;
+}
+
+function classifyProviderError(err: unknown): ClassifiedError {
+  const e = err as { status?: number; message?: string; retryAfterMs?: number };
+  const raw = e instanceof Error ? e.message : String(e?.message ?? err ?? "Unknown provider error");
+  const lower = raw.toLowerCase();
+  const statusFromMsg = raw.match(/\b(400|401|402|403|404|429|500|502|503|504)\b/);
+  const status = typeof e?.status === "number" ? e.status : statusFromMsg ? Number(statusFromMsg[1]) : 0;
+
+  if (status === 400 || lower.includes("invalid_argument")) {
+    return {
+      httpStatus: 400,
+      category: "bad_request",
+      retryableSameProvider: false,
+      failover: true, // Try next provider if request format failed on one provider
+      summary: "Upstream rejected request parameters (HTTP 400).",
+    };
+  }
+  if (status === 401 || status === 403 || lower.includes("api key not valid") || lower.includes("unauthorized") || lower.includes("permission_denied")) {
+    return {
+      httpStatus: status || 401,
+      category: "auth",
+      retryableSameProvider: false,
+      failover: true,
+      summary: `Authentication failed (HTTP ${status || 401}). Verify provider API key.`,
+    };
+  }
+  if (status === 429 || lower.includes("rate limit") || lower.includes("resource_exhausted") || lower.includes("quota")) {
+    const isQuota = lower.includes("quota") || lower.includes("resource_exhausted") || lower.includes("exceeded your current");
+    return {
+      httpStatus: 429,
+      category: isQuota ? "quota" : "rate_limit",
+      retryAfterMs: e?.retryAfterMs,
+      retryableSameProvider: false,
+      failover: true,
+      summary: isQuota ? "API quota exhausted (HTTP 429)." : "Rate limit reached (HTTP 429).",
+    };
+  }
+  if (status === 402 || lower.includes("insufficient credits") || lower.includes("payment required")) {
+    return {
+      httpStatus: 402,
+      category: "quota",
+      retryableSameProvider: false,
+      failover: true,
+      summary: "Provider quota or credits exhausted (HTTP 402).",
+    };
+  }
+  if (lower.includes("timeout") || lower.includes("aborted") || status === 504) {
+    return {
+      httpStatus: 504,
+      category: "timeout",
+      retryableSameProvider: false,
+      failover: true,
+      summary: "Provider timed out.",
+    };
+  }
+  if (status >= 500 || lower.includes("overloaded") || lower.includes("unavailable")) {
+    return {
+      httpStatus: status || 503,
+      category: "server",
+      retryableSameProvider: true,
+      failover: true,
+      summary: `Temporary upstream error (HTTP ${status || 503}).`,
+    };
+  }
+  return {
+    httpStatus: status || 502,
+    category: "unknown",
+    retryableSameProvider: false,
+    failover: true,
+    summary: "Provider request failed.",
+  };
+}
+
+function markFailure(id: AiProviderId, classified: ClassifiedError) {
+  const st = runtimeState[id];
+  st.lastCheckedAt = new Date().toISOString();
+  st.consecutiveFailures += 1;
+  st.lastError = classified.summary;
+
+  if (classified.category === "auth") {
+    st.state = "auth_error";
+    st.cooldownUntil = Date.now() + 2 * 60_000; // Do not hammer invalid key on every request
+  } else if (classified.category === "quota") {
+    st.state = "quota_exhausted";
+    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 5 * 60_000);
+  } else if (classified.category === "rate_limit") {
+    st.state = "rate_limited";
+    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 60_000);
+  } else {
+    st.state = "unavailable";
+    if (st.consecutiveFailures >= 2 || classified.category === "timeout") {
+      st.cooldownUntil = Date.now() + 45_000; // Short circuit breaker
+    }
+  }
+}
+
+export function getAiProvidersHealth() {
+  const order = getAiProviderOrder();
+  const now = Date.now();
+  const providers = order.map((id) => {
+    const st = runtimeState[id];
+    const configured = st.configured();
+    const circuitOpen = configured && st.cooldownUntil > now;
+    const circuitState = !configured
+      ? "disabled"
+      : circuitOpen
+        ? "open"
+        : st.consecutiveFailures > 0
+          ? "half_open"
+          : "closed";
+    const status: ProviderHealthState = !configured ? "unconfigured" : st.state;
+    const retryAfterSec = circuitOpen ? Math.max(1, Math.ceil((st.cooldownUntil - now) / 1000)) : 0;
+
+    return {
+      id,
+      label: PROVIDER_LABELS[id],
+      envVar:
+        id === "gemini"
+          ? "GEMINI_API_KEY"
+          : id === "groq"
+            ? "GROQ_API_KEY"
+            : "OPENROUTER_API_KEY",
+      configured,
+      // Explicitly distinguish "key configured" from "verified capable of generating responses"
+      generationVerified: configured && st.state === "healthy",
+      status,
+      circuitState,
+      retryAfterSec,
+      activeModel: st.activeModel,
+      lastCheckedAt: st.lastCheckedAt,
+      lastSuccessAt: st.lastSuccessAt,
+      lastLatencyMs: st.lastLatencyMs,
+      lastError: configured ? st.lastError : null,
+    };
+  });
+
+  const anyConfigured = providers.some((p) => p.configured);
+  const anyVerifiedHealthy = providers.some((p) => p.status === "healthy");
+  const allConfiguredBlocked =
+    anyConfigured &&
+    providers
+      .filter((p) => p.configured)
+      .every((p) => p.status === "quota_exhausted" || p.status === "auth_error" || p.status === "rate_limited");
+
+  return {
+    providerOrder: order,
+    anyConfigured,
+    anyVerifiedHealthy,
+    allConfiguredBlocked,
+    retrievalSupport: {
+      tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
+      serpapiConfigured: Boolean(process.env.SERPAPI_KEY?.trim()),
+      openWebRetrievalActive: true,
+    },
+    providers,
+  };
+}
+
+export function isAnyAiProviderConfigured(): boolean {
+  return (
+    runtimeState.gemini.configured() ||
+    runtimeState.groq.configured() ||
+    runtimeState.openrouter.configured()
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Fast Evidence Retrieval (Tavily -> Open Wikipedia/DDG) for non-Gemini LLMs
+// Never substitutes for an LLM; only supplies real numbered web evidence.
+// ---------------------------------------------------------------------------
+interface EvidenceItem {
+  title: string;
+  url: string;
+  domain: string;
+  snippet: string;
+}
+
+async function fetchJsonWithAbort<T>(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<{ data: T; headers: Headers }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    if (!res.ok) {
+      const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+      let bodyText = "";
+      try {
+        bodyText = (await res.text()).slice(0, 350);
+      } catch {
+        // Ignore body read error
+      }
+      const err = new Error(`HTTP ${res.status}: ${bodyText}`) as Error & {
+        status?: number;
+        retryAfterMs?: number;
+      };
+      err.status = res.status;
+      err.retryAfterMs = retryAfterMs;
+      throw err;
+    }
+    const data = (await res.json()) as T;
+    return { data, headers: res.headers };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function retrieveWebEvidence(query: string, language: string, maxMs = 3500): Promise<{
+  items: EvidenceItem[];
+  sourceLabel: string;
+}> {
+  const trimmed = query.trim().slice(0, 260);
+  if (!trimmed) return { items: [], sourceLabel: "none" };
+
+  // 1. Tavily Retrieval (if configured)
+  const tavilyKey = process.env.TAVILY_API_KEY?.trim();
+  if (tavilyKey) {
+    try {
+      const { data } = await fetchJsonWithAbort<{
+        results?: Array<{ title?: string; url?: string; content?: string }>;
+      }>(
+        "https://api.tavily.com/search",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            api_key: tavilyKey,
+            query: trimmed,
+            max_results: 6,
+            include_answer: false, // Tavily is used for web evidence retrieval only
+          }),
+        },
+        maxMs
+      );
+      const items: EvidenceItem[] = [];
+      for (const r of data.results ?? []) {
+        if (r.title && r.url && isSafeHttpUrl(r.url)) {
+          items.push({
+            title: r.title.trim(),
+            url: r.url.trim(),
+            domain: domainOf(r.url),
+            snippet: (r.content ?? "").replace(/\s+/g, " ").trim().slice(0, 420),
+          });
+        }
+      }
+      if (items.length > 0) {
+        return { items, sourceLabel: "Tavily Web Retrieval" };
+      }
+    } catch {
+      // Fall through to free open retrieval
+    }
+  }
+
+  // 2. Free Open Web Retrieval (Wikipedia + DuckDuckGo Instant Answer)
+  const wikiLang = ["en", "bn", "ar", "hi", "ur"].includes(language) ? language : "en";
+  const items: EvidenceItem[] = [];
+  const seen = new Set<string>();
+
+  await Promise.all([
+    fetchJsonWithAbort<{
+      query?: { search?: Array<{ title?: string; snippet?: string; pageid?: number }> };
+    }>(
+      `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch=${encodeURIComponent(trimmed)}`,
+      { headers: { "User-Agent": "IqrafulGlobalSearch/1.0" } },
+      Math.min(maxMs, 2800)
+    )
+      .then(({ data }) => {
+        for (const s of data.query?.search ?? []) {
+          if (!s.title || !s.pageid) continue;
+          const url = `https://${wikiLang}.wikipedia.org/?curid=${s.pageid}`;
+          if (seen.has(url)) continue;
+          seen.add(url);
+          items.push({
+            title: s.title,
+            url,
+            domain: `${wikiLang}.wikipedia.org`,
+            snippet: (s.snippet ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 350),
+          });
+        }
+      })
+      .catch(() => {}),
+
+    fetchJsonWithAbort<{
+      AbstractText?: string;
+      AbstractURL?: string;
+      Heading?: string;
+      RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
+    }>(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(trimmed)}&format=json&no_html=1&skip_disambig=1`,
+      { headers: { "User-Agent": "IqrafulGlobalSearch/1.0" } },
+      Math.min(maxMs, 2800)
+    )
+      .then(({ data }) => {
+        if (data.AbstractText && data.AbstractURL && isSafeHttpUrl(data.AbstractURL) && !seen.has(data.AbstractURL)) {
+          seen.add(data.AbstractURL);
+          items.push({
+            title: data.Heading || trimmed,
+            url: data.AbstractURL,
+            domain: domainOf(data.AbstractURL),
+            snippet: data.AbstractText.slice(0, 400),
+          });
+        }
+        for (const t of (data.RelatedTopics ?? []).slice(0, 3)) {
+          if (t.Text && t.FirstURL && isSafeHttpUrl(t.FirstURL) && !seen.has(t.FirstURL)) {
+            seen.add(t.FirstURL);
+            items.push({
+              title: t.Text.split(" - ")[0]?.slice(0, 90) || trimmed,
+              url: t.FirstURL,
+              domain: domainOf(t.FirstURL),
+              snippet: t.Text.slice(0, 300),
+            });
+          }
+        }
+      })
+      .catch(() => {}),
+  ]);
+
+  return {
+    items: items.slice(0, 6),
+    sourceLabel: items.length > 0 ? "Wikipedia + DuckDuckGo Retrieval" : "none",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Model Resolution for Groq & OpenRouter
+// ---------------------------------------------------------------------------
+async function resolveGroqModel(apiKey: string): Promise<string> {
+  const override = process.env.GROQ_MODEL?.trim();
+  if (groqModelsCache && groqModelsCache.expiresAt > Date.now()) {
+    if (override && groqModelsCache.models.includes(override)) return override;
+    for (const preferred of GROQ_PREFERRED_MODELS) {
+      if (groqModelsCache.models.includes(preferred)) return preferred;
+    }
+    if (groqModelsCache.models.length > 0) return groqModelsCache.models[0];
+  }
+
+  try {
+    const { data } = await fetchJsonWithAbort<{
+      data?: Array<{ id?: string; active?: boolean }>;
+    }>(
+      "https://api.groq.com/openai/v1/models",
+      {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: "application/json",
+        },
+      },
+      3500
+    );
+    const excludePattern = /whisper|guard|orpheus|tts|embed|playai|distil/i;
+    const chatModels = (data.data ?? [])
+      .filter((m) => m.id && m.active !== false && !excludePattern.test(m.id))
+      .map((m) => m.id!);
+
+    if (chatModels.length > 0) {
+      groqModelsCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: chatModels };
+      if (override && chatModels.includes(override)) return override;
+      for (const preferred of GROQ_PREFERRED_MODELS) {
+        if (chatModels.includes(preferred)) return preferred;
+      }
+      const qwenMatch = chatModels.find((id) => /qwen/i.test(id));
+      if (qwenMatch) return qwenMatch;
+      const llamaMatch = chatModels.find((id) => /llama/i.test(id));
+      if (llamaMatch) return llamaMatch;
+      return chatModels[0];
+    }
+  } catch (err) {
+    // Re-throw auth errors immediately so we do not waste a second call on a bad key
+    const classified = classifyProviderError(err);
+    if (classified.category === "auth") throw err;
+  }
+
+  return override || GROQ_PREFERRED_MODELS[0];
+}
+
+async function resolveOpenRouterFreeModels(): Promise<string[]> {
+  const override = process.env.OPENROUTER_MODEL?.trim();
+  if (openRouterFreeCache && openRouterFreeCache.expiresAt > Date.now()) {
+    return override
+      ? [override, ...openRouterFreeCache.models.filter((m) => m !== override)]
+      : openRouterFreeCache.models;
+  }
+
+  try {
+    const { data } = await fetchJsonWithAbort<{
+      data?: Array<{ id?: string; pricing?: { prompt?: string | number; completion?: string | number } }>;
+    }>(
+      "https://openrouter.ai/api/v1/models",
+      { headers: { Accept: "application/json" } },
+      3500
+    );
+    const excludePattern = /lyria|image|audio|whisper|embed|tts|rerank|toolcall/i;
+    const freeIds = (data.data ?? [])
+      .filter((m) => {
+        if (!m.id || excludePattern.test(m.id)) return false;
+        if (m.id === "openrouter/free") return true;
+        if (m.id.endsWith(":free")) return true;
+        const p = Number(m.pricing?.prompt ?? 1);
+        const c = Number(m.pricing?.completion ?? 1);
+        return p === 0 && c === 0;
+      })
+      .map((m) => m.id!);
+
+    if (freeIds.length > 0) {
+      const ordered: string[] = [];
+      for (const p of OPENROUTER_PREFERRED_FREE) {
+        if (freeIds.includes(p)) ordered.push(p);
+      }
+      for (const id of freeIds) {
+        if (!ordered.includes(id)) ordered.push(id);
+      }
+      openRouterFreeCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: ordered.slice(0, 8) };
+      return override
+        ? [override, ...openRouterFreeCache.models.filter((m) => m !== override)]
+        : openRouterFreeCache.models;
+    }
+  } catch {
+    // Use verified auto-router fallback
+  }
+
+  return override ? [override, "openrouter/free"] : ["openrouter/free"];
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-Compatible Chat Completions Caller (Groq & OpenRouter)
+// ---------------------------------------------------------------------------
+interface ChatCompletionResponse {
+  model?: string;
+  choices?: Array<{
+    message?: {
+      content?: string | null;
+    };
+  }>;
+}
+
+function buildOpenAiMessages(params: {
+  systemInstruction: string;
+  userPrompt: string;
+  history?: Array<{ role: "user" | "assistant"; content: string }>;
+  evidence: EvidenceItem[];
+}) {
+  const evidenceBlock =
+    params.evidence.length > 0
+      ? `\n\nRetrieved web evidence (cite using [1], [2], etc. ONLY when supported; never invent URLs or facts not in these sources):\n${params.evidence
+          .map((e, i) => `[${i + 1}] ${e.title} (${e.domain}) — ${e.snippet}`)
+          .join("\n")}`
+      : "\n\nNote: Live web search grounding was unavailable for this fallback turn. Be transparent if a question depends on breaking real-time events or prices.";
+
+  const msgs: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+    { role: "system", content: `${params.systemInstruction}${evidenceBlock}` },
+  ];
+
+  for (const h of (params.history ?? []).slice(-8)) {
+    msgs.push({ role: h.role, content: h.content.slice(0, 3500) });
+  }
+  msgs.push({ role: "user", content: params.userPrompt });
+  return msgs;
+}
+
+async function callGroq(params: {
+  systemInstruction: string;
+  userPrompt: string;
+  history?: Array<{ role: "user" | "assistant"; content: string }>;
+  evidence: EvidenceItem[];
+  timeoutMs: number;
+}): Promise<{ answer: string; model: string }> {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey) throw new Error("GROQ_API_KEY is not configured.");
+
+  const model = await resolveGroqModel(apiKey);
+  const { data } = await fetchJsonWithAbort<ChatCompletionResponse>(
+    "https://api.groq.com/openai/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        messages: buildOpenAiMessages(params),
+        max_tokens: 1400,
+      }),
+    },
+    params.timeoutMs
+  );
+
+  const answer = (data.choices?.[0]?.message?.content ?? "").trim();
+  if (!answer) {
+    throw new Error("Groq returned an empty response.");
+  }
+  return { answer, model: data.model || model };
+}
+
+async function callOpenRouter(params: {
+  systemInstruction: string;
+  userPrompt: string;
+  history?: Array<{ role: "user" | "assistant"; content: string }>;
+  evidence: EvidenceItem[];
+  timeoutMs: number;
+}): Promise<{ answer: string; model: string }> {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey) throw new Error("OPENROUTER_API_KEY is not configured.");
+
+  const candidates = await resolveOpenRouterFreeModels();
+  const appUrl = process.env.APP_URL?.trim() || "https://iqraful-search-engine-a2ws.vercel.app";
+  const deadline = Date.now() + params.timeoutMs;
+  let lastErr: unknown = null;
+
+  for (const model of candidates.slice(0, 2)) {
+    const remaining = deadline - Date.now();
+    if (remaining < 1500) break;
+    try {
+      const { data } = await fetchJsonWithAbort<ChatCompletionResponse>(
+        "https://openrouter.ai/api/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+            "HTTP-Referer": appUrl,
+            "X-Title": "Iqraful Global AI Search",
+          },
+          body: JSON.stringify({
+            model,
+            messages: buildOpenAiMessages(params),
+            max_tokens: 1300,
+          }),
+        },
+        Math.min(remaining, 7500)
+      );
+      const answer = (data.choices?.[0]?.message?.content ?? "").trim();
+      if (!answer) {
+        lastErr = new Error("OpenRouter returned an empty response.");
+        continue;
+      }
+      return { answer, model: data.model || model };
+    } catch (err) {
+      lastErr = err;
+      const cls = classifyProviderError(err);
+      if (cls.category === "auth" || cls.category === "quota") {
+        throw err; // Do not retry invalid key or exhausted account
+      }
+    }
+  }
+
+  throw lastErr ?? new Error("No OpenRouter free model responded.");
+}
+
+// ---------------------------------------------------------------------------
+// Public Multi-Provider AI Search & Summarization Entrypoints
+// ---------------------------------------------------------------------------
+export interface MultiProviderAiResult {
+  answer: string;
+  citations: Citation[];
+  model: string;
+  provider: AiProviderId;
+  providerLabel: string;
+  answerType: "ai_synthesis";
+  fallbackUsed: boolean;
+  groundedBy: string;
+  mode: AiMode;
+  language: string;
+  latencyMs: number;
+  attemptedProviders: Array<{ provider: AiProviderId; ok: boolean; error?: string }>;
+}
+
+export async function runMultiProviderAiSearch(params: {
+  query: string;
+  mode?: AiMode;
+  language?: string;
+  history?: Array<{ role: "user" | "assistant"; content: string }>;
+  targetUrl?: string;
+}): Promise<MultiProviderAiResult> {
+  const mode: AiMode = params.mode ?? "overview";
+  const language = params.language ?? "en";
+  const startedAt = Date.now();
+  const globalDeadline = startedAt + GLOBAL_AI_BUDGET_MS;
+  const order = getAiProviderOrder();
+  const attempted: Array<{ provider: AiProviderId; ok: boolean; error?: string }> = [];
+
+  const systemInstruction = buildSystemInstruction(mode, language);
+  let promptText = params.query.trim();
+  if (params.targetUrl && isSafeHttpUrl(params.targetUrl)) {
+    promptText = `Source URL to examine: ${params.targetUrl}\n\nUser request: ${promptText}`;
+  }
+
+  let cachedEvidence: { items: EvidenceItem[]; sourceLabel: string } | null = null;
+  const ensureEvidence = async () => {
+    if (cachedEvidence) return cachedEvidence;
+    const remaining = globalDeadline - Date.now();
+    if (remaining < 4500) {
+      cachedEvidence = { items: [], sourceLabel: "none" };
+      return cachedEvidence;
+    }
+    cachedEvidence = await retrieveWebEvidence(params.query, language, Math.min(3500, remaining - 3000));
+    return cachedEvidence;
+  };
+
+  const configuredProviders = order.filter((id) => runtimeState[id].configured());
+  if (configuredProviders.length === 0) {
+    const err = new Error(
+      "AI Search requires at least one configured provider key (GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY)."
+    ) as Error & { status?: number };
+    err.status = 503;
+    throw err;
+  }
+
+  // First try non-open-circuit providers; if all circuits are open, try half-open probe only when budget allows
+  const readyProviders = configuredProviders.filter((id) => !isCircuitOpen(id));
+  const candidateQueue = readyProviders.length > 0 ? readyProviders : configuredProviders.slice(0, 1);
+
+  for (let i = 0; i < candidateQueue.length; i++) {
+    const providerId = candidateQueue[i];
+    const remainingBudget = globalDeadline - Date.now();
+    if (remainingBudget < 2000) break;
+
+    const perProviderTimeout = Math.min(PROVIDER_TIMEOUT_MS[providerId], remainingBudget - 500);
+    const providerStart = Date.now();
+    const isFallback = i > 0 || providerId !== order[0];
+
+    try {
+      if (providerId === "gemini") {
+        const res = await runAiSearch({
+          ...params,
+          timeoutMs: perProviderTimeout,
+        });
+        const latencyMs = Date.now() - providerStart;
+        markSuccess("gemini", res.model, latencyMs);
+        attempted.push({ provider: "gemini", ok: true });
+        return {
+          answer: res.answer,
+          citations: res.citations,
+          model: res.model,
+          provider: "gemini",
+          providerLabel: PROVIDER_LABELS.gemini,
+          answerType: "ai_synthesis",
+          fallbackUsed: isFallback,
+          groundedBy: "Google Search Grounding",
+          mode,
+          language,
+          latencyMs: Date.now() - startedAt,
+          attemptedProviders: attempted,
+        };
+      }
+
+      // Non-Gemini providers combine retrieved web evidence with LLM synthesis
+      const evidence = await ensureEvidence();
+      const postEvidenceTimeout = Math.min(perProviderTimeout, globalDeadline - Date.now() - 400);
+      if (postEvidenceTimeout < 1500) {
+        throw new Error("Timeout budget exhausted before fallback call.");
+      }
+
+      const completion =
+        providerId === "groq"
+          ? await callGroq({
+              systemInstruction,
+              userPrompt: promptText,
+              history: params.history,
+              evidence: evidence.items,
+              timeoutMs: postEvidenceTimeout,
+            })
+          : await callOpenRouter({
+              systemInstruction,
+              userPrompt: promptText,
+              history: params.history,
+              evidence: evidence.items,
+              timeoutMs: postEvidenceTimeout,
+            });
+
+      const latencyMs = Date.now() - providerStart;
+      markSuccess(providerId, completion.model, latencyMs);
+      attempted.push({ provider: providerId, ok: true });
+
+      const citations: Citation[] = evidence.items.map((item) => ({
+        title: item.title,
+        url: item.url,
+        domain: item.domain,
+      }));
+
+      return {
+        answer: completion.answer,
+        citations,
+        model: completion.model,
+        provider: providerId,
+        providerLabel: PROVIDER_LABELS[providerId],
+        answerType: "ai_synthesis",
+        fallbackUsed: isFallback,
+        groundedBy: evidence.sourceLabel !== "none" ? evidence.sourceLabel : "Model knowledge (no live web evidence retrieved)",
+        mode,
+        language,
+        latencyMs: Date.now() - startedAt,
+        attemptedProviders: attempted,
+      };
+    } catch (err) {
+      const classified = classifyProviderError(err);
+      markFailure(providerId, classified);
+      attempted.push({ provider: providerId, ok: false, error: classified.summary });
+      // Optional single short exponential retry for transient 5xx only if budget > 10s
+      if (classified.retryableSameProvider && globalDeadline - Date.now() > 10_000) {
+        await new Promise((r) => setTimeout(r, 250));
+        try {
+          if (providerId === "gemini") {
+            const retryRes = await runAiSearch({ ...params, timeoutMs: 7000 });
+            markSuccess("gemini", retryRes.model, Date.now() - providerStart);
+            attempted[attempted.length - 1] = { provider: "gemini", ok: true };
+            return {
+              answer: retryRes.answer,
+              citations: retryRes.citations,
+              model: retryRes.model,
+              provider: "gemini",
+              providerLabel: PROVIDER_LABELS.gemini,
+              answerType: "ai_synthesis",
+              fallbackUsed: isFallback,
+              groundedBy: "Google Search Grounding",
+              mode,
+              language,
+              latencyMs: Date.now() - startedAt,
+              attemptedProviders: attempted,
+            };
+          }
+        } catch (retryErr) {
+          const retryCls = classifyProviderError(retryErr);
+          markFailure(providerId, retryCls);
+          attempted[attempted.length - 1] = { provider: providerId, ok: false, error: retryCls.summary };
+        }
+      }
+      if (!classified.failover) break;
+    }
+  }
+
+  // Never fabricate an answer when all providers are unavailable
+  const allQuota = attempted.length > 0 && attempted.every((a) => (a.error ?? "").toLowerCase().includes("quota") || (a.error ?? "").includes("429"));
+  const detailLines = attempted.map((a) => `${PROVIDER_LABELS[a.provider]}: ${a.error || "unavailable"}`).join("; ");
+  const missingFallbacks = DEFAULT_ORDER.filter((id) => !runtimeState[id].configured());
+  const hint =
+    missingFallbacks.length > 0
+      ? ` Configure ${missingFallbacks.map((id) => (id === "groq" ? "GROQ_API_KEY" : id === "openrouter" ? "OPENROUTER_API_KEY" : "GEMINI_API_KEY")).join(" or ")} for automatic fallback.`
+      : "";
+
+  const finalErr = new Error(
+    allQuota
+      ? `AI Search is temporarily paused because all active AI providers reached their quota or rate limits (${detailLines}).${hint}`
+      : `All configured AI providers are temporarily unavailable (${detailLines}).${hint}`
+  ) as Error & { status?: number; attemptedProviders?: typeof attempted };
+  finalErr.status = allQuota ? 429 : 503;
+  finalErr.attemptedProviders = attempted;
+  throw finalErr;
+}
+
+export async function runMultiProviderDocumentSummary(params: {
+  title: string;
+  text: string;
+  authors?: string[];
+  year?: string;
+  sourceUrl?: string;
+  style?: DocumentSummaryStyle;
+  language?: string;
+}) {
+  const startedAt = Date.now();
+  const globalDeadline = startedAt + GLOBAL_AI_BUDGET_MS;
+  const order = getAiProviderOrder();
+  const langName = LANG_NAMES[params.language ?? "en"] ?? "English";
+  const configured = order.filter((id) => runtimeState[id].configured());
+
+  if (configured.length === 0) {
+    const err = new Error("Document summarization requires an AI provider key on the server.") as Error & { status?: number };
+    err.status = 503;
+    throw err;
+  }
+
+  const systemInstruction = `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided excerpt. Never invent citations or numbers not in the text. Style: ${params.style ?? "executive"}.`;
+  const userPrompt = `Title: ${params.title}\n${params.authors?.length ? `Authors: ${params.authors.join(", ")}\n` : ""}${params.year ? `Year: ${params.year}\n` : ""}\nExcerpt:\n"""\n${params.text.trim().slice(0, 20_000)}\n"""\n\nSummarize strictly based on the excerpt above.`;
+
+  const ready = configured.filter((id) => !isCircuitOpen(id));
+  const queue = ready.length > 0 ? ready : configured.slice(0, 1);
+  const errors: string[] = [];
+
+  for (const id of queue) {
+    const remaining = globalDeadline - Date.now();
+    if (remaining < 2000) break;
+    const tStart = Date.now();
+    const timeoutMs = Math.min(PROVIDER_TIMEOUT_MS[id], remaining - 500);
+    try {
+      if (id === "gemini") {
+        const res = await runDocumentSummary({ ...params, timeoutMs });
+        markSuccess("gemini", res.model, Date.now() - tStart);
+        return { ...res, provider: "gemini" as AiProviderId, providerLabel: PROVIDER_LABELS.gemini };
+      }
+      const res =
+        id === "groq"
+          ? await callGroq({ systemInstruction, userPrompt, evidence: [], timeoutMs })
+          : await callOpenRouter({ systemInstruction, userPrompt, evidence: [], timeoutMs });
+      markSuccess(id, res.model, Date.now() - tStart);
+      return {
+        summary: res.answer,
+        model: res.model,
+        provider: id,
+        providerLabel: PROVIDER_LABELS[id],
+        style: params.style ?? "executive",
+        language: params.language ?? "en",
+      };
+    } catch (err) {
+      const cls = classifyProviderError(err);
+      markFailure(id, cls);
+      errors.push(`${PROVIDER_LABELS[id]}: ${cls.summary}`);
+    }
+  }
+
+  const finalErr = new Error(`Document summarization is temporarily unavailable (${errors.join("; ")}).`) as Error & { status?: number };
+  finalErr.status = errors.some((e) => e.includes("429") || e.toLowerCase().includes("quota")) ? 429 : 503;
+  throw finalErr;
+}

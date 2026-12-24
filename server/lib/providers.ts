@@ -99,9 +99,11 @@ function domainOf(urlStr: string): string {
 // ---------------------------------------------------------------------------
 export function getProvidersStatus() {
   return {
-    gemini: { configured: isGeminiConfigured(), envVar: "GEMINI_API_KEY", role: "AI Search, Grounding, Vision" },
+    gemini: { configured: isGeminiConfigured(), envVar: "GEMINI_API_KEY", role: "Primary AI Search, Grounding, Vision & Live Voice" },
+    groq: { configured: Boolean(process.env.GROQ_API_KEY?.trim()), envVar: "GROQ_API_KEY", role: "Fallback AI Synthesis (Dynamic Model)" },
+    openrouter: { configured: Boolean(process.env.OPENROUTER_API_KEY?.trim()), envVar: "OPENROUTER_API_KEY", role: "Fallback AI Synthesis (Free Router)" },
     brave: { configured: Boolean(process.env.BRAVE_SEARCH_API_KEY?.trim()), envVar: "BRAVE_SEARCH_API_KEY", role: "Web Search Upgrade" },
-    tavily: { configured: Boolean(process.env.TAVILY_API_KEY?.trim()), envVar: "TAVILY_API_KEY", role: "AI Research Search Upgrade" },
+    tavily: { configured: Boolean(process.env.TAVILY_API_KEY?.trim()), envVar: "TAVILY_API_KEY", role: "Web Evidence Retrieval Upgrade" },
     unsplash: { configured: Boolean(process.env.UNSPLASH_ACCESS_KEY?.trim()), envVar: "UNSPLASH_ACCESS_KEY", role: "Image Search Upgrade" },
     pixabay: { configured: Boolean(process.env.PIXABAY_API_KEY?.trim()), envVar: "PIXABAY_API_KEY", role: "Image Search Upgrade" },
     youtube: { configured: Boolean(process.env.YOUTUBE_API_KEY?.trim()), envVar: "YOUTUBE_API_KEY", role: "YouTube Data API v3" },

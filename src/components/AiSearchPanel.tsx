@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AudioLines,
   Bookmark,
@@ -30,6 +30,9 @@ interface TurnMessage {
   content: string;
   citations?: Citation[];
   model?: string;
+  providerLabel?: string;
+  groundedBy?: string;
+  fallbackUsed?: boolean;
 }
 
 const AI_MODES: Array<{ id: AiMode; label: string }> = [
@@ -60,10 +63,23 @@ export function AiSearchPanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feedbackSent, setFeedbackSent] = useState<"helpful" | "not_helpful" | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const executePrompt = async (promptText: string, resetThread = false, activeMode: AiMode = mode) => {
     const trimmed = promptText.trim();
     if (!trimmed) return;
+
+    // Cancel any previous in-flight AI request to prevent duplicate traffic and stale overwrites
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setError(null);
     setFeedbackSent(null);
@@ -82,9 +98,13 @@ export function AiSearchPanel({
         answer: string;
         citations: Citation[];
         model: string;
+        providerLabel?: string;
+        groundedBy?: string;
+        fallbackUsed?: boolean;
         conversationId?: string;
       }>("/api/ai/search", {
         method: "POST",
+        signal: controller.signal,
         body: JSON.stringify({
           query: trimmed,
           mode: activeMode,
@@ -94,6 +114,7 @@ export function AiSearchPanel({
           history: priorHistory,
         }),
       });
+      if (abortRef.current !== controller) return;
       setConversationId(res.conversationId);
       setMessages([
         ...nextBase,
@@ -102,13 +123,19 @@ export function AiSearchPanel({
           content: res.answer || "No synthesized answer was returned for this query.",
           citations: res.citations ?? [],
           model: res.model,
+          providerLabel: res.providerLabel,
+          groundedBy: res.groundedBy,
+          fallbackUsed: res.fallbackUsed,
         },
       ]);
       setFollowUp("");
     } catch (err) {
+      if ((err as Error).name === "AbortError" || abortRef.current !== controller) return;
       setError((err as Error).message || "AI Search request failed.");
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        setLoading(false);
+      }
     }
   };
 
@@ -235,7 +262,11 @@ export function AiSearchPanel({
                   <Sparkles className="h-3.5 w-3.5 text-amber-300" />
                   Iqraful AI Answer
                 </span>
-                <span className="text-white/90 font-medium">Grounded web synthesis</span>
+                <span className="text-white/90 font-medium truncate">
+                  {msg.providerLabel
+                    ? `${msg.fallbackUsed ? "Fallback AI" : "AI Synthesis"} · ${msg.providerLabel}${msg.groundedBy ? ` (${msg.groundedBy})` : ""}`
+                    : "Grounded web synthesis"}
+                </span>
               </div>
             )}
             <div className="p-5 sm:p-6">

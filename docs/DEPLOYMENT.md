@@ -33,9 +33,18 @@ npm start
    update public.profiles set role = 'admin' where email = 'your-admin@example.com';
    ```
 
-## 4. Gemini AI Provider Setup
+## 4. Multi-Provider AI & Live Voice Setup
 
-Configure `GEMINI_API_KEY` on the server. All `@google/genai` calls (AI Search with Google Search grounding, Deep Research, Fact Checking, Article Summarization, Translation, and Visual/Camera Search) execute strictly on the backend.
+Configure AI provider keys strictly on the server (never prefix with `VITE_`):
+- `GEMINI_API_KEY` — Primary AI provider (AI Search with Google Search grounding, Visual/Camera Search, and single-use ephemeral tokens for Live Voice via `POST /api/live/token`).
+- `GROQ_API_KEY` — Optional automatic fallback #1 (fast open-weight inference; model is dynamically verified from Groq's live `/openai/v1/models` endpoint).
+- `OPENROUTER_API_KEY` — Optional automatic fallback #2 (uses OpenRouter's free auto-router `openrouter/free` and live `:free` text models).
+- `AI_PROVIDER_ORDER` — Optional priority list (default: `gemini,groq,openrouter`).
+- `GROQ_MODEL` / `OPENROUTER_MODEL` — Optional model overrides.
+
+When failing over from Gemini to Groq or OpenRouter, Iqraful retrieves numbered web evidence using `TAVILY_API_KEY` (if set) or free open web retrieval (Wikipedia + DuckDuckGo) and passes it to the fallback LLM so citations remain grounded. All `/api/ai/search` requests enforce a 24-second global deadline, per-provider timeouts, Retry-After handling, and short circuit breakers so Vercel's 30-second serverless limit is never hit.
+
+Live Voice uses Vercel-compatible single-use ephemeral tokens (`POST /api/live/token`) that let the browser connect directly to Gemini's Live API (`BidiGenerateContentConstrained`) without exposing `GEMINI_API_KEY` or deploying a persistent WebSocket server on Vercel.
 
 ## 5. Optional Multi-Provider Search API Keys
 

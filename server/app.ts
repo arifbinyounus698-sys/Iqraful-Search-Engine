@@ -2,14 +2,19 @@ import express, { type Request, type Response, type NextFunction } from "express
 import { z } from "zod";
 import { createAnonChatRouter } from "./lib/anonChatRoutes.ts";
 import {
+  getAiProvidersHealth,
+  isAnyAiProviderConfigured,
+  runMultiProviderAiSearch,
+  runMultiProviderDocumentSummary,
+} from "./lib/aiRouter.ts";
+import {
   getGeminiHealthStatus,
   handleGeminiError,
   isGeminiConfigured,
   isSafeHttpUrl,
-  runAiSearch,
-  runDocumentSummary,
   runVisionSearch,
 } from "./lib/gemini.ts";
+import { LIVE_MODEL, LIVE_VOICES, mintLiveVoiceToken } from "./lib/liveToken.ts";
 import { fetchVerifiedPdfBuffer } from "./lib/pdfProxy.ts";
 import {
   getProvidersStatus,
@@ -114,31 +119,74 @@ export function createApp() {
   // -------------------------------------------------------------------------
   app.get("/api/health", (_req, res) => {
     const geminiHealth = getGeminiHealthStatus();
+    const aiHealth = getAiProvidersHealth();
+    const geminiEntry = aiHealth.providers.find((p) => p.id === "gemini");
+    const effectiveGeminiStatus =
+      geminiEntry?.status === "quota_exhausted" || geminiEntry?.status === "rate_limited"
+        ? "quota_limited"
+        : geminiEntry?.status === "auth_error" || geminiEntry?.status === "unavailable"
+          ? geminiEntry.status
+          : geminiHealth.status;
     res.json({
       ok: true,
       name: "Iqraful Global AI Search Engine",
       supabaseConfigured: isSupabaseConfigured(),
       geminiConfigured: isGeminiConfigured(),
-      geminiStatus: geminiHealth.status,
-      geminiMessage: geminiHealth.message,
+      geminiStatus: effectiveGeminiStatus,
+      geminiGenerationVerified: Boolean(geminiEntry?.generationVerified),
+      geminiMessage: geminiEntry?.lastError || geminiHealth.message,
+      ai: aiHealth,
       providers: getProvidersStatus(),
     });
   });
 
-  // Safe status endpoint for Gemini Live API (gemini-4-live) voice conversations
-  app.get("/api/live/status", (_req, res) => {
+  // Honest AI provider readiness endpoint (never exposes secrets)
+  app.get("/api/ai/status", (_req, res) => {
     res.json({
       ok: true,
-      model: "gemini-4-live",
-      configured: isGeminiConfigured(),
-      voices: [
-        { id: "Zephyr", label: "Zephyr", description: "Bright & natural" },
-        { id: "Puck", label: "Puck", description: "Upbeat & friendly" },
-        { id: "Kore", label: "Kore", description: "Clear & calm" },
-        { id: "Charon", label: "Charon", description: "Deep & informative" },
-        { id: "Fenrir", label: "Fenrir", description: "Warm & expressive" },
-      ],
+      ...getAiProvidersHealth(),
     });
+  });
+
+  // Serverless-ready Gemini Live API status & single-use ephemeral token minting
+  app.get("/api/live/status", (_req, res) => {
+    const geminiHealth = getGeminiHealthStatus();
+    res.json({
+      ok: true,
+      model: LIVE_MODEL,
+      transport: "ephemeral_direct_websocket",
+      serverlessCompatible: true,
+      configured: isGeminiConfigured(),
+      status: geminiHealth.status,
+      voices: LIVE_VOICES,
+    });
+  });
+
+  const liveTokenSchema = z.object({
+    voiceName: z.string().max(40).optional(),
+    language: z.enum(["en", "bn", "ar", "hi", "ur"]).default("en"),
+  });
+
+  app.post("/api/live/token", rateLimit(12, 60_000), async (req, res) => {
+    const parsed = liveTokenSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid Live Voice configuration request." });
+    }
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({
+        error: "Live Voice requires GEMINI_API_KEY configured on the server.",
+      });
+    }
+    try {
+      const issued = await mintLiveVoiceToken(parsed.data);
+      return res.json({
+        ok: true,
+        ...issued,
+      });
+    } catch (err) {
+      const mapped = handleGeminiError(err);
+      return res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
   // Serverless-ready Anonymous Global Chat endpoints (Supabase Realtime + Atomic RPC)
@@ -372,9 +420,9 @@ export function createApp() {
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid AI search request." });
     }
-    if (!isGeminiConfigured()) {
+    if (!isAnyAiProviderConfigured()) {
       return res.status(503).json({
-        error: "AI Search requires GEMINI_API_KEY configured on the server.",
+        error: "AI Search requires GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY configured on the server.",
       });
     }
     if (parsed.data.targetUrl && !isSafeHttpUrl(parsed.data.targetUrl)) {
@@ -382,8 +430,14 @@ export function createApp() {
     }
 
     try {
-      const result = await runAiSearch(parsed.data);
-      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/search", provider: "Gemini", durationMs: Date.now() - start, ok: true });
+      const result = await runMultiProviderAiSearch(parsed.data);
+      recordTelemetry({
+        timestamp: new Date().toISOString(),
+        route: "/api/ai/search",
+        provider: `${result.providerLabel} (${result.model})`,
+        durationMs: Date.now() - start,
+        ok: true,
+      });
 
       let savedConversationId = parsed.data.conversationId;
       const user = await resolveUserFromToken(req.headers.authorization);
@@ -392,7 +446,7 @@ export function createApp() {
           query: parsed.data.query.slice(0, 300),
           category: "ai",
           language: parsed.data.language,
-          provider: result.model,
+          provider: `${result.providerLabel}:${result.model}`,
         });
         savedConversationId = await saveAiConversation(user.id, {
           conversationId: parsed.data.conversationId,
@@ -408,9 +462,11 @@ export function createApp() {
 
       res.json({ ...result, conversationId: savedConversationId });
     } catch (err) {
-      const mapped = handleGeminiError(err);
-      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/search", provider: "Gemini", durationMs: Date.now() - start, ok: false, error: mapped.message });
-      res.status(mapped.status).json({ error: mapped.message });
+      const e = err as Error & { status?: number; attemptedProviders?: unknown };
+      const status = typeof e.status === "number" ? e.status : 503;
+      const message = e.message || "AI Search is temporarily unavailable. Please try again.";
+      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/search", provider: "AI Router", durationMs: Date.now() - start, ok: false, error: message });
+      res.status(status).json({ error: message, attemptedProviders: e.attemptedProviders });
     }
   });
 
@@ -486,20 +542,22 @@ export function createApp() {
     if (!parsed.success) {
       return res.status(400).json({ error: "Please provide at least a short excerpt of extracted document text to summarize." });
     }
-    if (!isGeminiConfigured()) {
-      return res.status(503).json({ error: "Document summarization requires GEMINI_API_KEY configured on the server." });
+    if (!isAnyAiProviderConfigured()) {
+      return res.status(503).json({ error: "Document summarization requires an AI provider key configured on the server." });
     }
     if (parsed.data.sourceUrl && !isSafeHttpUrl(parsed.data.sourceUrl)) {
       return res.status(400).json({ error: "Invalid source URL." });
     }
     try {
-      const result = await runDocumentSummary(parsed.data);
-      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/summarize-document", provider: "Gemini Summary", durationMs: Date.now() - start, ok: true });
+      const result = await runMultiProviderDocumentSummary(parsed.data);
+      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/summarize-document", provider: `${result.providerLabel} Summary`, durationMs: Date.now() - start, ok: true });
       return res.json(result);
     } catch (err) {
-      const mapped = handleGeminiError(err);
-      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/summarize-document", provider: "Gemini Summary", durationMs: Date.now() - start, ok: false, error: mapped.message });
-      return res.status(mapped.status).json({ error: mapped.message });
+      const e = err as Error & { status?: number };
+      const status = typeof e.status === "number" ? e.status : 503;
+      const message = e.message || "Document summarization is temporarily unavailable.";
+      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/summarize-document", provider: "AI Summary Router", durationMs: Date.now() - start, ok: false, error: message });
+      return res.status(status).json({ error: message });
     }
   });
 
