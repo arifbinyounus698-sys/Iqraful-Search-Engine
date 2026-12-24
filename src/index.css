@@ -1,6 +1,5 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
-@import "leaflet/dist/leaflet.css";
 
 @theme {
   --font-display: "Outfit", "Noto Sans Bengali", "Noto Sans Arabic", "Noto Sans Devanagari", system-ui, sans-serif;
@@ -235,29 +234,29 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Reference-accurate masked artwork sprites from uploaded official reference */
+/* Optimized cropped WebP artwork from the approved official reference */
 .iq-hero-robot-art {
-  background-image: url("/assets/aistudio/Iqraful_AI_Search_Universe_32d70567.png");
-  background-size: 350% auto;
-  background-position: 0% 24%;
+  background-image: url("/assets/aistudio/iqraful-robot.webp");
+  background-size: cover;
+  background-position: center;
   background-repeat: no-repeat;
-  -webkit-mask-image: radial-gradient(ellipse 84% 88% at 48% 50%, #000 58%, transparent 100%);
-  mask-image: radial-gradient(ellipse 84% 88% at 48% 50%, #000 58%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 84% 86% at 48% 50%, #000 58%, transparent 100%);
+  mask-image: radial-gradient(ellipse 84% 86% at 48% 50%, #000 58%, transparent 100%);
 }
 
 .iq-hero-earth-art {
-  background-image: url("/assets/aistudio/Iqraful_AI_Search_Universe_32d70567.png");
-  background-size: 300% auto;
-  background-position: 100% 25%;
+  background-image: url("/assets/aistudio/iqraful-earth.webp");
+  background-size: cover;
+  background-position: center;
   background-repeat: no-repeat;
   -webkit-mask-image: radial-gradient(ellipse 86% 86% at 54% 48%, #000 56%, transparent 100%);
   mask-image: radial-gradient(ellipse 86% 86% at 54% 48%, #000 56%, transparent 100%);
 }
 
 .iq-assistant-avatar-art {
-  background-image: url("/assets/aistudio/Iqraful_AI_Search_Universe_32d70567.png");
-  background-size: 1120% auto;
-  background-position: 2.2% 72.5%;
+  background-image: url("/assets/aistudio/iqraful-avatar.webp");
+  background-size: cover;
+  background-position: center;
   background-repeat: no-repeat;
 }
 

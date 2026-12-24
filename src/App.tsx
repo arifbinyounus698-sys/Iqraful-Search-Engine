@@ -1,17 +1,9 @@
-import { useEffect, useState } from "react";
-import { X } from "lucide-react";
-import { AdminView } from "./components/AdminView";
-import { AllToolsView } from "./components/AllToolsView";
-import { AnonymousChatView } from "./components/AnonymousChatView";
-import { AuthModal } from "./components/AuthModal";
-import { CalculatorModal } from "./components/CalculatorModal";
-import { DashboardView } from "./components/DashboardView";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { Loader2, X } from "lucide-react";
 import { Footer } from "./components/Footer";
 import { Header } from "./components/Header";
 import { HeroSection } from "./components/HeroSection";
 import { HomeSections } from "./components/HomeSections";
-import { LiveVoiceModal } from "./components/LiveVoiceModal";
-import { ResultsView } from "./components/ResultsView";
 import { apiFetch, setAuthToken } from "./lib/api";
 import { BRAND_META } from "./lib/brand";
 import { getDirection, TRANSLATIONS } from "./lib/i18n";
@@ -24,6 +16,42 @@ import type {
   TrendingResponse,
   UserProfile,
 } from "./types/search";
+
+const AdminView = lazy(() =>
+  import("./components/AdminView").then((m) => ({ default: m.AdminView }))
+);
+const AllToolsView = lazy(() =>
+  import("./components/AllToolsView").then((m) => ({ default: m.AllToolsView }))
+);
+const AnonymousChatView = lazy(() =>
+  import("./components/AnonymousChatView").then((m) => ({ default: m.AnonymousChatView }))
+);
+const AuthModal = lazy(() =>
+  import("./components/AuthModal").then((m) => ({ default: m.AuthModal }))
+);
+const CalculatorModal = lazy(() =>
+  import("./components/CalculatorModal").then((m) => ({ default: m.CalculatorModal }))
+);
+const DashboardView = lazy(() =>
+  import("./components/DashboardView").then((m) => ({ default: m.DashboardView }))
+);
+const LiveVoiceModal = lazy(() =>
+  import("./components/LiveVoiceModal").then((m) => ({ default: m.LiveVoiceModal }))
+);
+const ResultsView = lazy(() =>
+  import("./components/ResultsView").then((m) => ({ default: m.ResultsView }))
+);
+
+function ViewLoadingFallback() {
+  return (
+    <div className="mx-auto max-w-[1380px] px-4 sm:px-6 lg:px-8 py-12">
+      <div className="iq-card flex items-center justify-center gap-3 rounded-2xl p-8 text-sm font-semibold text-[#0c2b8f] dark:text-slate-200">
+        <Loader2 className="h-5 w-5 animate-spin text-blue-600 dark:text-cyan-400" />
+        <span>Loading...</span>
+      </div>
+    </div>
+  );
+}
 
 type InfoSection = "about" | "privacy" | "terms" | "help";
 
@@ -117,19 +145,51 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    setTrendingLoading(true);
-    apiFetch<TrendingResponse>("/api/trending")
-      .then((data) => setTrending(data))
-      .catch(() => setTrending({ trends: [], latestNews: [] }))
-      .finally(() => setTrendingLoading(false));
+    let cancelled = false;
+    const loadBackgroundData = () => {
+      if (cancelled) return;
+      apiFetch<TrendingResponse>("/api/trending")
+        .then((data) => {
+          if (!cancelled) setTrending(data);
+        })
+        .catch(() => {
+          if (!cancelled) setTrending({ trends: [], latestNews: [] });
+        })
+        .finally(() => {
+          if (!cancelled) setTrendingLoading(false);
+        });
 
-    apiFetch<{ geminiConfigured?: boolean; geminiStatus?: "online" | "quota_limited" | "unconfigured" }>("/api/health")
-      .then((h) =>
-        setGeminiStatus(
-          h.geminiStatus ?? (h.geminiConfigured ? "online" : "unconfigured")
-        )
-      )
-      .catch(() => setGeminiStatus("unconfigured"));
+      apiFetch<{ geminiConfigured?: boolean; geminiStatus?: "online" | "quota_limited" | "unconfigured" }>("/api/health")
+        .then((h) => {
+          if (!cancelled) {
+            setGeminiStatus(
+              h.geminiStatus ?? (h.geminiConfigured ? "online" : "unconfigured")
+            );
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setGeminiStatus("unconfigured");
+        });
+    };
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    if (typeof win.requestIdleCallback === "function") {
+      const idleId = win.requestIdleCallback(loadBackgroundData, { timeout: 600 });
+      return () => {
+        cancelled = true;
+        win.cancelIdleCallback?.(idleId);
+      };
+    }
+
+    const timer = window.setTimeout(loadBackgroundData, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, []);
 
   const handleNavigate = (nextView: AppView, nextCat?: SearchCategory) => {
@@ -253,85 +313,102 @@ export default function App() {
           </>
         )}
 
-        {view === "results" && (
-          <ResultsView
-            query={submittedQuery}
-            category={category}
-            aiMode={aiMode}
-            language={language}
-            t={t}
-            user={user}
-            onQueryChange={(val) => {
-              setQuery(val);
-              if (!val) setSubmittedQuery("");
-            }}
-            onSearch={handleSearch}
-            onCategoryChange={(cat) => setCategory(cat)}
-            onRequireAuth={() => setAuthModal("login")}
-            onBookmark={(item) => void handleBookmark(item)}
-            onSaveSearch={(label, q, cat) => void handleSaveSearch(label, q, cat)}
-            onOpenLiveVoice={() => setLiveVoiceOpen(true)}
-          />
-        )}
+        {view !== "home" && (
+          <Suspense fallback={<ViewLoadingFallback />}>
+            {view === "results" && (
+              <ResultsView
+                query={submittedQuery}
+                category={category}
+                aiMode={aiMode}
+                language={language}
+                t={t}
+                user={user}
+                onQueryChange={(val) => {
+                  setQuery(val);
+                  if (!val) setSubmittedQuery("");
+                }}
+                onSearch={handleSearch}
+                onCategoryChange={(cat) => setCategory(cat)}
+                onRequireAuth={() => setAuthModal("login")}
+                onBookmark={(item) => void handleBookmark(item)}
+                onSaveSearch={(label, q, cat) => void handleSaveSearch(label, q, cat)}
+                onOpenLiveVoice={() => setLiveVoiceOpen(true)}
+              />
+            )}
 
-        {view === "tools" && (
-          <AllToolsView
-            onLaunchAiTool={(mode, sample) => {
-              setAiMode(mode);
-              handleSearch(sample, "ai");
-            }}
-            onLaunchCategory={(cat, sample) => {
-              if (sample) handleSearch(sample, cat);
-              else handleNavigate("results", cat);
-            }}
-          />
-        )}
+            {view === "tools" && (
+              <AllToolsView
+                onLaunchAiTool={(mode, sample) => {
+                  setAiMode(mode);
+                  handleSearch(sample, "ai");
+                }}
+                onLaunchCategory={(cat, sample) => {
+                  if (sample) handleSearch(sample, cat);
+                  else handleNavigate("results", cat);
+                }}
+              />
+            )}
 
-        {view === "dashboard" && (
-          <DashboardView
-            user={user}
-            language={language}
-            theme={theme}
-            onOpenAuth={(mode) => setAuthModal(mode)}
-            onRunSearch={(q, cat) => handleSearch(q, cat)}
-            onLanguageChange={setLanguage}
-            onThemeChange={setTheme}
-          />
-        )}
+            {view === "dashboard" && (
+              <DashboardView
+                user={user}
+                language={language}
+                theme={theme}
+                onOpenAuth={(mode) => setAuthModal(mode)}
+                onRunSearch={(q, cat) => handleSearch(q, cat)}
+                onLanguageChange={setLanguage}
+                onThemeChange={setTheme}
+              />
+            )}
 
-        {view === "admin" && <AdminView />}
+            {view === "admin" && <AdminView />}
 
-        {view === "chat" && (
-          <AnonymousChatView
-            language={language}
-            onBackHome={() => handleNavigate("home")}
-          />
+            {view === "chat" && (
+              <AnonymousChatView
+                language={language}
+                onBackHome={() => handleNavigate("home")}
+              />
+            )}
+          </Suspense>
         )}
       </main>
 
       <Footer t={t} onNavigate={handleNavigate} onOpenInfo={(sec) => setInfoModal(sec)} />
 
-      {authModal && (
-        <AuthModal
-          mode={authModal}
-          onModeChange={(next) => setAuthModal(next)}
-          onClose={() => setAuthModal(null)}
-          onSuccess={(loggedUser, notice) => {
-            setUser(loggedUser);
-            setAuthModal(null);
-            if (notice) showToast(notice);
-            else showToast(`Welcome, ${loggedUser.displayName}`);
-          }}
-        />
-      )}
+      {(authModal || calculatorOpen || liveVoiceOpen) && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-sm">
+              <div className="iq-card flex items-center gap-3 rounded-2xl px-6 py-4 text-sm font-semibold text-[#0c2b8f] dark:text-white">
+                <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
+                <span>Loading...</span>
+              </div>
+            </div>
+          }
+        >
+          {authModal && (
+            <AuthModal
+              mode={authModal}
+              onModeChange={(next) => setAuthModal(next)}
+              onClose={() => setAuthModal(null)}
+              onSuccess={(loggedUser, notice) => {
+                setUser(loggedUser);
+                setAuthModal(null);
+                if (notice) showToast(notice);
+                else showToast(`Welcome, ${loggedUser.displayName}`);
+              }}
+            />
+          )}
 
-      {calculatorOpen && <CalculatorModal onClose={() => setCalculatorOpen(false)} />}
+          {calculatorOpen && <CalculatorModal onClose={() => setCalculatorOpen(false)} />}
 
-      {liveVoiceOpen && (
-        <LiveVoiceModal
-          language={language}
-          onClose={() => setLiveVoiceOpen(false)}
-        />
+          {liveVoiceOpen && (
+            <LiveVoiceModal
+              language={language}
+              onClose={() => setLiveVoiceOpen(false)}
+            />
+          )}
+        </Suspense>
       )}
 
       {infoModal && (

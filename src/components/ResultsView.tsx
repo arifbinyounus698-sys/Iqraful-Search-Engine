@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   Bookmark,
   BookOpen,
@@ -17,8 +17,6 @@ import {
   Video,
   X,
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { apiFetch } from "../lib/api";
 import type { TranslationPack } from "../lib/i18n";
 import type {
@@ -35,10 +33,21 @@ import type {
   VideoResult,
   WebResult,
 } from "../types/search";
-import { AiSearchPanel } from "./AiSearchPanel";
-import { MapResults } from "./MapResults";
-import { PdfViewerModal, type PdfViewerDocument } from "./PdfViewerModal";
+import type { PdfViewerDocument } from "./PdfViewerModal";
 import { SearchBar } from "./SearchBar";
+
+const AiSearchPanel = lazy(() =>
+  import("./AiSearchPanel").then((m) => ({ default: m.AiSearchPanel }))
+);
+const MapResults = lazy(() =>
+  import("./MapResults").then((m) => ({ default: m.MapResults }))
+);
+const PdfViewerModal = lazy(() =>
+  import("./PdfViewerModal").then((m) => ({ default: m.PdfViewerModal }))
+);
+const MarkdownContent = lazy(() =>
+  import("./MarkdownContent").then((m) => ({ default: m.MarkdownContent }))
+);
 
 interface ResultsViewProps {
   query: string;
@@ -363,15 +372,24 @@ export function ResultsView({
 
       {/* AI Search Mode */}
       {category === "ai" && (
-        <AiSearchPanel
-          initialQuery={query}
-          initialMode={aiMode}
-          language={language}
-          user={user}
-          onRequireAuth={onRequireAuth}
-          onBookmark={onBookmark}
-          onOpenLiveVoice={onOpenLiveVoice}
-        />
+        <Suspense
+          fallback={
+            <div className="iq-card flex items-center gap-3 rounded-2xl p-6 text-sm font-medium text-[#0c2b8f] dark:text-slate-200">
+              <Loader2 className="h-5 w-5 animate-spin text-blue-600 dark:text-cyan-400" />
+              <span>Loading AI Search...</span>
+            </div>
+          }
+        >
+          <AiSearchPanel
+            initialQuery={query}
+            initialMode={aiMode}
+            language={language}
+            user={user}
+            onRequireAuth={onRequireAuth}
+            onBookmark={onBookmark}
+            onOpenLiveVoice={onOpenLiveVoice}
+          />
+        </Suspense>
       )}
 
       {/* Loading & Error */}
@@ -678,7 +696,16 @@ export function ResultsView({
             )}
           </div>
           <div className="lg:col-span-7">
-            <MapResults places={mapResults} selectedId={selectedPlaceId} onSelect={setSelectedPlaceId} />
+            <Suspense
+              fallback={
+                <div className="iq-card flex h-[460px] items-center justify-center rounded-2xl text-sm font-medium text-[#0c2b8f] dark:text-slate-200">
+                  <Loader2 className="me-2 h-5 w-5 animate-spin text-blue-600" />
+                  <span>Loading interactive map...</span>
+                </div>
+              }
+            >
+              <MapResults places={mapResults} selectedId={selectedPlaceId} onSelect={setSelectedPlaceId} />
+            </Suspense>
           </div>
         </div>
       )}
@@ -871,7 +898,9 @@ export function ResultsView({
           {shoppingSummary && (
             <div className="iq-card rounded-2xl p-5">
               <div className="prose prose-sm dark:prose-invert max-w-none leading-relaxed">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{shoppingSummary}</ReactMarkdown>
+                <Suspense fallback={<div className="text-xs text-slate-500">Formatting summary...</div>}>
+                  <MarkdownContent>{shoppingSummary}</MarkdownContent>
+                </Suspense>
               </div>
             </div>
           )}
@@ -997,7 +1026,9 @@ export function ResultsView({
                 </div>
               ) : (
                 <div className="prose prose-sm dark:prose-invert max-w-none leading-relaxed">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{newsSummaryModal.text}</ReactMarkdown>
+                  <Suspense fallback={<div className="text-xs text-slate-500">Formatting summary...</div>}>
+                    <MarkdownContent>{newsSummaryModal.text}</MarkdownContent>
+                  </Suspense>
                 </div>
               )}
             </div>
@@ -1007,14 +1038,25 @@ export function ResultsView({
 
       {/* In-Browser PDF Viewer, Text Extractor & AI Summarizer Modal */}
       {activePdf && (
-        <PdfViewerModal
-          doc={activePdf}
-          language={language}
-          user={user}
-          onClose={() => setActivePdf(null)}
-          onRequireAuth={onRequireAuth}
-          onBookmark={onBookmark}
-        />
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
+              <div className="iq-card flex items-center gap-3 rounded-2xl px-6 py-4 text-sm font-semibold text-[#0c2b8f] dark:text-white">
+                <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
+                <span>Loading PDF Viewer...</span>
+              </div>
+            </div>
+          }
+        >
+          <PdfViewerModal
+            doc={activePdf}
+            language={language}
+            user={user}
+            onClose={() => setActivePdf(null)}
+            onRequireAuth={onRequireAuth}
+            onBookmark={onBookmark}
+          />
+        </Suspense>
       )}
     </div>
   );

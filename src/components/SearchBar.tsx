@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   Camera,
   Loader2,
@@ -10,11 +10,13 @@ import {
   X,
   ExternalLink,
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { apiFetch } from "../lib/api";
 import { getSpeechLang, type TranslationPack } from "../lib/i18n";
 import type { Citation, SearchCategory, SupportedLanguage } from "../types/search";
+
+const MarkdownContent = lazy(() =>
+  import("./MarkdownContent").then((m) => ({ default: m.MarkdownContent }))
+);
 
 interface SearchBarProps {
   query: string;
@@ -508,7 +510,9 @@ export function SearchBar({
               {visualResult && (
                 <div className="iq-tile rounded-2xl p-4 space-y-4">
                   <div className="prose prose-sm dark:prose-invert max-w-none leading-relaxed">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{visualResult.answer}</ReactMarkdown>
+                    <Suspense fallback={<div className="text-xs text-slate-500">Formatting response...</div>}>
+                      <MarkdownContent>{visualResult.answer}</MarkdownContent>
+                    </Suspense>
                   </div>
                   {visualResult.citations.length > 0 && (
                     <div className="border-t border-blue-200/80 dark:border-white/10 pt-3">
