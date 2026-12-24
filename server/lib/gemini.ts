@@ -6,6 +6,14 @@ import {
   type AiErrorClassification,
 } from "./aiDiagnostics.ts";
 
+import {
+  buildLanguagePolicyInstruction,
+  normalizeQueryUnicode,
+  resolveResponseLanguage,
+  type LanguageDetectionResult,
+  type SupportedLanguage,
+} from "./language.ts";
+
 export const GEMINI_MODEL = "gemini-helium";
 
 let cachedClient: GoogleGenAI | null = null;
@@ -284,11 +292,16 @@ export type AiMode =
   | "compare"
   | "writing";
 
-export function buildSystemInstruction(mode: AiMode, language: string): string {
-  const langName = LANG_NAMES[language] ?? "English";
+export function buildSystemInstruction(
+  mode: AiMode,
+  language: string,
+  detection?: LanguageDetectionResult
+): string {
+  const resolved =
+    detection ?? resolveResponseLanguage({ uiLanguage: language });
+  const languagePolicy = buildLanguagePolicyInstruction(resolved);
   const base = [
     `You are Iqraful AI, the research and synthesis engine of Iqraful Global AI Search.`,
-    `Always respond in ${langName} unless the user explicitly asks for translation into another language.`,
     `Use live search grounding to verify facts. Never invent facts, statistics, quotes, URLs, or citations.`,
     `If reliable information is unavailable or uncertain, state that uncertainty transparently.`,
     `Format responses cleanly in Markdown with concise headings, bullet points, or tables where helpful.`,
@@ -311,7 +324,7 @@ export function buildSystemInstruction(mode: AiMode, language: string): string {
       "Assist the user with clear, publication-ready writing tailored to their request, grounded in accurate facts when applicable.",
   };
 
-  return `${base.join(" ")}\n\nMode: ${modeInstructions[mode]}`;
+  return `${base.join(" ")}\n\n${languagePolicy}\n\nMode: ${modeInstructions[mode]}`;
 }
 
 export async function runAiSearch(params: {
@@ -327,8 +340,14 @@ export async function runAiSearch(params: {
   }
   const ai = getGeminiClient();
   const mode: AiMode = params.mode ?? "overview";
-  const language = params.language ?? "en";
-  const systemInstruction = buildSystemInstruction(mode, language);
+  const originalQuery = normalizeQueryUnicode(params.query);
+  const detection = resolveResponseLanguage({
+    query: originalQuery,
+    uiLanguage: params.language,
+    history: params.history,
+  });
+  const language: SupportedLanguage = detection.explicitTargetLanguage ?? detection.language;
+  const systemInstruction = buildSystemInstruction(mode, language, detection);
 
   const tools: Array<{ type: "google_search" } | { type: "url_context" }> = [
     { type: "google_search" },
@@ -337,7 +356,7 @@ export async function runAiSearch(params: {
     tools.push({ type: "url_context" });
   }
 
-  let promptText = params.query.trim();
+  let promptText = originalQuery;
   if (params.targetUrl && isSafeHttpUrl(params.targetUrl)) {
     promptText = `Source URL to examine: ${params.targetUrl}\n\nUser request: ${promptText}`;
   }
@@ -384,6 +403,8 @@ export async function runAiSearch(params: {
     model: GEMINI_MODEL,
     mode,
     language,
+    originalQuery,
+    detectedLanguage: detection.language,
   };
 }
 
@@ -397,9 +418,14 @@ export async function runVisionSearch(params: {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
-  const langName = LANG_NAMES[params.language ?? "en"] ?? "English";
-  const userPrompt = params.prompt?.trim()
-    ? `${params.prompt.trim()}\n\nAlso identify key objects, landmarks, text, or concepts in this image and search the web for verified information about them.`
+  const cleanPrompt = params.prompt ? normalizeQueryUnicode(params.prompt) : "";
+  const detection = resolveResponseLanguage({
+    query: cleanPrompt,
+    uiLanguage: params.language,
+  });
+  const languagePolicy = buildLanguagePolicyInstruction(detection);
+  const userPrompt = cleanPrompt
+    ? `${cleanPrompt}\n\nAlso identify key objects, landmarks, text, or concepts in this image and search the web for verified information about them.`
     : "Identify what is shown in this image (objects, landmarks, text, species, or products), provide a clear explanation, list 3 suggested web search queries, and include verified web references where available.";
 
   const ac = new AbortController();
@@ -420,7 +446,7 @@ export async function runVisionSearch(params: {
             text: userPrompt,
           },
         ],
-        system_instruction: `You are Iqraful Visual Search. Respond in ${langName}. Be truthful about what you can and cannot identify visually. Never invent brands, prices, or identities.`,
+        system_instruction: `You are Iqraful Visual Search. Be truthful about what you can and cannot identify visually. Never invent brands, prices, or identities.\n\n${languagePolicy}`,
         tools: [{ type: "google_search" }],
         generation_config: { thinking_level: "low" },
         store: false,
@@ -444,7 +470,9 @@ export async function runGroundedWebSearch(query: string, language = "en") {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
-  const langName = LANG_NAMES[language] ?? "English";
+  const originalQuery = normalizeQueryUnicode(query);
+  const detection = resolveResponseLanguage({ query: originalQuery, uiLanguage: language });
+  const langName = LANG_NAMES[detection.explicitTargetLanguage ?? detection.language] ?? "English";
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error("Timeout after 6000ms")), 6_000);
   let interaction;
@@ -452,7 +480,7 @@ export async function runGroundedWebSearch(query: string, language = "en") {
     interaction = await ai.interactions.create(
       {
         model: GEMINI_MODEL,
-        input: `Search the web for: "${query}". Provide a concise 2-sentence factual overview in ${langName} based strictly on grounded web results.`,
+        input: `Search the web for: "${originalQuery}". Provide a concise 2-sentence factual overview in natural ${langName} (using native Unicode script, never transliterating Bengali into English) based strictly on grounded web results.`,
         tools: [{ type: "google_search" }],
         generation_config: { thinking_level: "minimal" },
         store: false,
@@ -491,7 +519,13 @@ export async function runDocumentSummary(params: {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
-  const langName = LANG_NAMES[params.language ?? "en"] ?? "English";
+  const detection = resolveResponseLanguage({
+    query: params.title,
+    uiLanguage: params.language,
+    documentText: params.text,
+  });
+  const effectiveLang = detection.explicitTargetLanguage ?? detection.language;
+  const languagePolicy = buildLanguagePolicyInstruction(detection);
   const style: DocumentSummaryStyle = params.style ?? "executive";
   const styleInstructions: Record<DocumentSummaryStyle, string> = {
     executive:
@@ -506,7 +540,7 @@ export async function runDocumentSummary(params: {
       "Explain this document in plain, accessible language suitable for a curious student without losing factual accuracy. Include brief definitions for technical terms.",
   };
 
-  const trimmedText = params.text.trim().slice(0, 28_000);
+  const trimmedText = params.text.normalize("NFC").trim().slice(0, 28_000);
   const metaLines = [
     `Title: ${params.title}`,
     params.authors?.length ? `Authors: ${params.authors.join(", ")}` : "",
@@ -525,7 +559,7 @@ export async function runDocumentSummary(params: {
       {
         model: GEMINI_MODEL,
         input: `${metaLines}\n\nExtracted Document Text:\n"""\n${trimmedText}\n"""\n\nPlease summarize strictly based on the extracted text above.`,
-        system_instruction: `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided document text. Never fabricate citations, figures, or conclusions not present in the excerpt. If the excerpt is partial (e.g., first pages only), transparently mention that the summary covers the provided portion.\n\nStyle: ${styleInstructions[style]}`,
+        system_instruction: `You are Iqraful Document Summarizer. Respond in clean Markdown. Base your summary strictly on the provided document text. Never fabricate citations, figures, or conclusions not present in the excerpt. If the excerpt is partial (e.g., first pages only), transparently mention that the summary covers the provided portion.\n\n${languagePolicy}\n\nStyle: ${styleInstructions[style]}`,
         generation_config: { thinking_level: "low" },
         store: false,
       },
@@ -540,7 +574,7 @@ export async function runDocumentSummary(params: {
     summary: (interaction.output_text ?? "").trim(),
     model: GEMINI_MODEL,
     style,
-    language: params.language ?? "en",
+    language: effectiveLang,
   };
 }
 
@@ -549,7 +583,9 @@ export async function runGroundedShoppingSearch(query: string, language = "en") 
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
-  const langName = LANG_NAMES[language] ?? "English";
+  const originalQuery = normalizeQueryUnicode(query);
+  const detection = resolveResponseLanguage({ query: originalQuery, uiLanguage: language });
+  const langName = LANG_NAMES[detection.explicitTargetLanguage ?? detection.language] ?? "English";
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error("Timeout after 6000ms")), 6_000);
   let interaction;
@@ -557,7 +593,7 @@ export async function runGroundedShoppingSearch(query: string, language = "en") 
     interaction = await ai.interactions.create(
       {
         model: GEMINI_MODEL,
-        input: `Search the live web for real products matching: "${query}". Respond in ${langName}. List real, currently available product names, official or major retailers, and verified guidance without inventing prices, ratings, or stock counts. If an exact live price is not verified in search results, omit it.`,
+        input: `Search the live web for real products matching: "${originalQuery}". Respond in natural ${langName} (using native Unicode script, never transliterating Bengali into English). List real, currently available product names, official or major retailers, and verified guidance without inventing prices, ratings, or stock counts. If an exact live price is not verified in search results, omit it.`,
         tools: [{ type: "google_search" }],
         generation_config: { thinking_level: "low" },
         store: false,

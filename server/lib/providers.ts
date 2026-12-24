@@ -6,6 +6,12 @@ import {
   runGroundedShoppingSearch,
   runGroundedWebSearch,
 } from "./gemini.ts";
+import {
+  buildMultilingualSearchPlan,
+  hasBengaliScript,
+  normalizeQueryUnicode,
+  sanitizeSupportedLanguage,
+} from "./language.ts";
 
 const DEFAULT_UA = "IqrafulGlobalSearch/1.0 (+https://iqraful.search; Arif Bin Younus)";
 let gdeltCooldownUntil = 0;
@@ -126,12 +132,13 @@ export function getProvidersStatus() {
 // Autocomplete Suggestions
 // ---------------------------------------------------------------------------
 export async function searchSuggestions(query: string, language = "en"): Promise<string[]> {
-  const q = query.trim();
+  const q = normalizeQueryUnicode(query);
   if (q.length < 2) return [];
-  const wikiLang = ["en", "bn", "ar", "hi", "ur"].includes(language) ? language : "en";
+  const plan = buildMultilingualSearchPlan(q, sanitizeSupportedLanguage(language));
+  const wikiLang = plan.detectedLanguage;
   try {
     const data = await fetchJsonWithTimeout<[string, string[]]>(
-      `https://${wikiLang}.wikipedia.org/w/api.php?action=opensearch&limit=8&namespace=0&format=json&search=${encodeURIComponent(q)}`,
+      `https://${wikiLang}.wikipedia.org/w/api.php?action=opensearch&limit=8&namespace=0&format=json&utf8=1&search=${encodeURIComponent(q)}`,
       {},
       4000
     );
@@ -176,11 +183,13 @@ export async function searchWeb(params: {
   dateFilter?: string;
   includeAi?: boolean;
 }) {
-  const rawQuery = params.query.trim();
+  const rawQuery = normalizeQueryUnicode(params.query);
+  const plan = buildMultilingualSearchPlan(rawQuery, sanitizeSupportedLanguage(params.language));
   const effectiveQuery = params.domainFilter?.trim()
     ? `${rawQuery} site:${params.domainFilter.trim().replace(/^https?:\/\//, "").split("/")[0]}`
     : rawQuery;
-  const lang = ["en", "bn", "ar", "hi", "ur"].includes(params.language ?? "") ? params.language! : "en";
+  const lang = plan.detectedLanguage;
+  const nativeWikiQuery = plan.nativeKeywords || rawQuery;
   const page = Math.max(1, Math.min(5, params.page ?? 1));
   const results: WebResult[] = [];
   const providersUsed: string[] = [];
@@ -287,11 +296,12 @@ export async function searchWeb(params: {
     );
   }
 
+  // Native-language Wikipedia (uses original query / native keywords, never replaced with English)
   parallelTasks.push(
     fetchJsonWithTimeout<{
       query?: { search?: Array<{ title: string; snippet: string; timestamp?: string; pageid: number }> };
     }>(
-      `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(rawQuery)}&srlimit=8&sroffset=${(page - 1) * 8}&format=json&utf8=1`
+      `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(nativeWikiQuery)}&srlimit=8&sroffset=${(page - 1) * 8}&format=json&utf8=1`
     )
       .then((wiki) => {
         const items = wiki.query?.search ?? [];
@@ -303,15 +313,43 @@ export async function searchWeb(params: {
             domain: `${lang}.wikipedia.org`,
             snippet: stripTags(item.snippet),
             publishedAt: item.timestamp ? item.timestamp.slice(0, 10) : undefined,
-            source: "Wikipedia",
+            source: lang === "bn" ? "বাংলা Wikipedia" : "Wikipedia",
           });
         }
-        if (items.length > 0) providersUsed.push("Wikipedia");
+        if (items.length > 0) providersUsed.push(lang === "bn" ? "বাংলা Wikipedia" : "Wikipedia");
       })
       .catch(() => {})
   );
 
+  // Supplementary English global Wikipedia search (ONLY internally alongside Bengali results)
+  if (lang === "bn" && plan.supplementaryEnQuery && page === 1) {
+    parallelTasks.push(
+      fetchJsonWithTimeout<{
+        query?: { search?: Array<{ title: string; snippet: string; timestamp?: string; pageid: number }> };
+      }>(
+        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(plan.supplementaryEnQuery)}&srlimit=4&format=json&utf8=1`
+      )
+        .then((wiki) => {
+          const items = wiki.query?.search ?? [];
+          for (const item of items) {
+            const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(item.title.replace(/ /g, "_"))}`;
+            pushUnique({
+              title: `${item.title} — Wikipedia`,
+              url,
+              domain: "en.wikipedia.org",
+              snippet: stripTags(item.snippet),
+              publishedAt: item.timestamp ? item.timestamp.slice(0, 10) : undefined,
+              source: "English Wikipedia",
+            });
+          }
+          if (items.length > 0) providersUsed.push("English Wikipedia");
+        })
+        .catch(() => {})
+    );
+  }
+
   if (page === 1) {
+    const ddgQuery = plan.supplementaryEnQuery || rawQuery;
     parallelTasks.push(
       fetchJsonWithTimeout<{
         AbstractText?: string;
@@ -319,7 +357,7 @@ export async function searchWeb(params: {
         Heading?: string;
         RelatedTopics?: Array<{ Text?: string; FirstURL?: string; Topics?: Array<{ Text?: string; FirstURL?: string }> }>;
       }>(
-        `https://api.duckduckgo.com/?q=${encodeURIComponent(rawQuery)}&format=json&no_redirect=1&no_html=1`
+        `https://api.duckduckgo.com/?q=${encodeURIComponent(ddgQuery)}&format=json&no_redirect=1&no_html=1`
       )
         .then((ddg) => {
           let added = 0;
@@ -357,10 +395,20 @@ export async function searchWeb(params: {
     ? results.filter((r) => r.domain.toLowerCase().includes(params.domainFilter!.trim().toLowerCase()))
     : results;
 
+  // For Bengali queries, rank Bengali-script sources ahead of supplementary English references
+  if (lang === "bn") {
+    filteredResults.sort((a, b) => {
+      const aBn = hasBengaliScript(a.title) || hasBengaliScript(a.snippet) || a.domain.startsWith("bn.") ? 1 : 0;
+      const bBn = hasBengaliScript(b.title) || hasBengaliScript(b.snippet) || b.domain.startsWith("bn.") ? 1 : 0;
+      return bBn - aBn;
+    });
+  }
+
   const related = await searchSuggestions(rawQuery, lang);
 
   return {
     query: rawQuery,
+    detectedLanguage: lang,
     page,
     providers: Array.from(new Set(providersUsed)),
     aiOverview,
@@ -384,7 +432,13 @@ export interface ImageResult {
   provider: string;
 }
 
-export async function searchImages(query: string, page = 1) {
+export async function searchImages(query: string, page = 1, language = "en") {
+  const originalQuery = normalizeQueryUnicode(query);
+  const plan = buildMultilingualSearchPlan(originalQuery, sanitizeSupportedLanguage(language));
+  const mediaQuery =
+    plan.detectedLanguage === "bn" && plan.supplementaryEnQuery
+      ? plan.supplementaryEnQuery
+      : originalQuery;
   const results: ImageResult[] = [];
   const providers: string[] = [];
 
@@ -402,13 +456,13 @@ export async function searchImages(query: string, page = 1) {
           user?: { name?: string };
         }>;
       }>(
-        `https://api.unsplash.com/search/photos?query=${encodeURIComponent(query)}&page=${page}&per_page=18`,
+        `https://api.unsplash.com/search/photos?query=${encodeURIComponent(mediaQuery)}&page=${page}&per_page=18`,
         { headers: { Authorization: `Client-ID ${unsplashKey}` } }
       );
       for (const item of data.results ?? []) {
         if (item.urls?.regular && item.links?.html && isSafeHttpUrl(item.urls.regular) && isSafeHttpUrl(item.links.html)) {
           results.push({
-            title: item.alt_description || item.description || query,
+            title: item.alt_description || item.description || originalQuery,
             imageUrl: item.urls.regular,
             thumbUrl: item.urls.small && isSafeHttpUrl(item.urls.small) ? item.urls.small : item.urls.regular,
             sourceUrl: item.links.html,
@@ -440,12 +494,12 @@ export async function searchImages(query: string, page = 1) {
           user?: string;
         }>;
       }>(
-        `https://pixabay.com/api/?key=${encodeURIComponent(pixabayKey)}&q=${encodeURIComponent(query)}&image_type=photo&page=${page}&per_page=18&safesearch=true`
+        `https://pixabay.com/api/?key=${encodeURIComponent(pixabayKey)}&q=${encodeURIComponent(mediaQuery)}&image_type=photo&page=${page}&per_page=18&safesearch=true`
       );
       for (const h of data.hits ?? []) {
         if (h.webformatURL && h.pageURL && isSafeHttpUrl(h.webformatURL) && isSafeHttpUrl(h.pageURL)) {
           results.push({
-            title: h.tags || query,
+            title: h.tags || originalQuery,
             imageUrl: h.largeImageURL && isSafeHttpUrl(h.largeImageURL) ? h.largeImageURL : h.webformatURL,
             thumbUrl: h.webformatURL,
             sourceUrl: h.pageURL,
@@ -463,58 +517,68 @@ export async function searchImages(query: string, page = 1) {
     }
   }
 
-  // Always include Wikimedia Commons open-license images
-  try {
-    const offset = (page - 1) * 18;
-    const wiki = await fetchJsonWithTimeout<{
-      query?: {
-        pages?: Record<
-          string,
-          {
-            title: string;
-            imageinfo?: Array<{
-              url?: string;
-              thumburl?: string;
-              descriptionurl?: string;
-              width?: number;
-              height?: number;
-              extmetadata?: {
-                LicenseShortName?: { value?: string };
-                Artist?: { value?: string };
-              };
-            }>;
-          }
-        >;
-      };
-    }>(
-      `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(query + " filetype:bitmap")}&gsrlimit=20&gsroffset=${offset}&prop=imageinfo&iiprop=url|size|extmetadata|mime&iiurlwidth=640&format=json`
-    );
+  // Always include Wikimedia Commons open-license images (try native query first, then supplement if needed)
+  const seenSourceUrls = new Set<string>();
+  const runCommonsSearch = async (term: string, limit: number) => {
+    try {
+      const offset = (page - 1) * 18;
+      const wiki = await fetchJsonWithTimeout<{
+        query?: {
+          pages?: Record<
+            string,
+            {
+              title: string;
+              imageinfo?: Array<{
+                url?: string;
+                thumburl?: string;
+                descriptionurl?: string;
+                width?: number;
+                height?: number;
+                extmetadata?: {
+                  LicenseShortName?: { value?: string };
+                  Artist?: { value?: string };
+                };
+              }>;
+            }
+          >;
+        };
+      }>(
+        `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(term + " filetype:bitmap")}&gsrlimit=${limit}&gsroffset=${offset}&prop=imageinfo&iiprop=url|size|extmetadata|mime&iiurlwidth=640&format=json`
+      );
 
-    const pages = Object.values(wiki.query?.pages ?? {});
-    let count = 0;
-    for (const p of pages) {
-      const info = p.imageinfo?.[0];
-      if (!info?.thumburl || !info.descriptionurl || !isSafeHttpUrl(info.thumburl) || !isSafeHttpUrl(info.descriptionurl)) continue;
-      if (info.width && info.width < 200) continue;
-      results.push({
-        title: p.title.replace(/^File:/, "").replace(/\.[a-zA-Z0-9]+$/, "").replace(/_/g, " "),
-        imageUrl: info.url && isSafeHttpUrl(info.url) ? info.url : info.thumburl,
-        thumbUrl: info.thumburl,
-        sourceUrl: info.descriptionurl,
-        width: info.width,
-        height: info.height,
-        license: stripTags(info.extmetadata?.LicenseShortName?.value ?? "Wikimedia Commons"),
-        author: stripTags(info.extmetadata?.Artist?.value ?? ""),
-        provider: "Wikimedia Commons",
-      });
-      count++;
+      const pages = Object.values(wiki.query?.pages ?? {});
+      let count = 0;
+      for (const p of pages) {
+        const info = p.imageinfo?.[0];
+        if (!info?.thumburl || !info.descriptionurl || !isSafeHttpUrl(info.thumburl) || !isSafeHttpUrl(info.descriptionurl)) continue;
+        if (info.width && info.width < 200) continue;
+        if (seenSourceUrls.has(info.descriptionurl)) continue;
+        seenSourceUrls.add(info.descriptionurl);
+        results.push({
+          title: p.title.replace(/^File:/, "").replace(/\.[a-zA-Z0-9]+$/, "").replace(/_/g, " "),
+          imageUrl: info.url && isSafeHttpUrl(info.url) ? info.url : info.thumburl,
+          thumbUrl: info.thumburl,
+          sourceUrl: info.descriptionurl,
+          width: info.width,
+          height: info.height,
+          license: stripTags(info.extmetadata?.LicenseShortName?.value ?? "Wikimedia Commons"),
+          author: stripTags(info.extmetadata?.Artist?.value ?? ""),
+          provider: "Wikimedia Commons",
+        });
+        count++;
+      }
+      if (count > 0 && !providers.includes("Wikimedia Commons")) providers.push("Wikimedia Commons");
+    } catch {
+      // Return whatever succeeded
     }
-    if (count > 0) providers.push("Wikimedia Commons");
-  } catch {
-    // Return whatever succeeded
+  };
+
+  await runCommonsSearch(plan.nativeKeywords || originalQuery, 14);
+  if (results.length < 10 && plan.detectedLanguage === "bn" && plan.supplementaryEnQuery) {
+    await runCommonsSearch(plan.supplementaryEnQuery, 14);
   }
 
-  return { query, page, providers, results };
+  return { query: originalQuery, detectedLanguage: plan.detectedLanguage, page, providers, results };
 }
 
 // ---------------------------------------------------------------------------
@@ -530,13 +594,17 @@ export interface VideoResult {
   provider: string;
 }
 
-export async function searchVideos(query: string, page = 1) {
+export async function searchVideos(query: string, page = 1, language = "en") {
+  const originalQuery = normalizeQueryUnicode(query);
+  const plan = buildMultilingualSearchPlan(originalQuery, sanitizeSupportedLanguage(language));
   const results: VideoResult[] = [];
   const providers: string[] = [];
+  const seenUrls = new Set<string>();
 
   const ytKey = process.env.YOUTUBE_API_KEY?.trim();
   if (ytKey) {
     try {
+      const ytLangParam = plan.detectedLanguage === "bn" ? "&relevanceLanguage=bn" : "";
       const data = await fetchJsonWithTimeout<{
         items?: Array<{
           id?: { videoId?: string };
@@ -549,14 +617,17 @@ export async function searchVideos(query: string, page = 1) {
           };
         }>;
       }>(
-        `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=${encodeURIComponent(query)}&key=${encodeURIComponent(ytKey)}`
+        `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=${encodeURIComponent(originalQuery)}${ytLangParam}&key=${encodeURIComponent(ytKey)}`
       );
       for (const item of data.items ?? []) {
         const videoId = item.id?.videoId;
         if (!videoId || !item.snippet?.title) continue;
+        const url = `https://www.youtube.com/watch?v=${videoId}`;
+        if (seenUrls.has(url)) continue;
+        seenUrls.add(url);
         results.push({
           title: stripTags(item.snippet.title),
-          url: `https://www.youtube.com/watch?v=${videoId}`,
+          url,
           thumbUrl: item.snippet.thumbnails?.high?.url || item.snippet.thumbnails?.medium?.url || "",
           channel: item.snippet.channelTitle || "YouTube",
           description: stripTags(item.snippet.description ?? ""),
@@ -571,41 +642,51 @@ export async function searchVideos(query: string, page = 1) {
   }
 
   // Always augment/fallback with Internet Archive open-access videos
-  try {
-    const ia = await fetchJsonWithTimeout<{
-      response?: {
-        docs?: Array<{
-          identifier: string;
-          title?: string;
-          description?: string | string[];
-          creator?: string | string[];
-          publicdate?: string;
-        }>;
-      };
-    }>(
-      `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${query}) AND mediatype:movies`)}&fl[]=identifier,title,description,creator,publicdate&rows=12&page=${page}&output=json`
-    );
-    const docs = ia.response?.docs ?? [];
-    for (const d of docs) {
-      if (!d.identifier || !d.title) continue;
-      const desc = Array.isArray(d.description) ? d.description.join(" ") : d.description ?? "";
-      const creator = Array.isArray(d.creator) ? d.creator[0] : d.creator ?? "Internet Archive";
-      results.push({
-        title: stripTags(d.title),
-        url: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
-        thumbUrl: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`,
-        channel: stripTags(creator || "Internet Archive"),
-        description: stripTags(desc).slice(0, 220),
-        publishedAt: d.publicdate ? d.publicdate.slice(0, 10) : undefined,
-        provider: "Internet Archive",
-      });
+  const runArchiveVideoSearch = async (term: string) => {
+    try {
+      const ia = await fetchJsonWithTimeout<{
+        response?: {
+          docs?: Array<{
+            identifier: string;
+            title?: string;
+            description?: string | string[];
+            creator?: string | string[];
+            publicdate?: string;
+          }>;
+        };
+      }>(
+        `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${term}) AND mediatype:movies`)}&fl[]=identifier,title,description,creator,publicdate&rows=12&page=${page}&output=json`
+      );
+      const docs = ia.response?.docs ?? [];
+      for (const d of docs) {
+        if (!d.identifier || !d.title) continue;
+        const url = `https://archive.org/details/${encodeURIComponent(d.identifier)}`;
+        if (seenUrls.has(url)) continue;
+        seenUrls.add(url);
+        const desc = Array.isArray(d.description) ? d.description.join(" ") : d.description ?? "";
+        const creator = Array.isArray(d.creator) ? d.creator[0] : d.creator ?? "Internet Archive";
+        results.push({
+          title: stripTags(d.title),
+          url,
+          thumbUrl: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`,
+          channel: stripTags(creator || "Internet Archive"),
+          description: stripTags(desc).slice(0, 220),
+          publishedAt: d.publicdate ? d.publicdate.slice(0, 10) : undefined,
+          provider: "Internet Archive",
+        });
+      }
+      if (docs.length > 0 && !providers.includes("Internet Archive")) providers.push("Internet Archive");
+    } catch {
+      // Silent fallback
     }
-    if (docs.length > 0) providers.push("Internet Archive");
-  } catch {
-    // Silent fallback
+  };
+
+  await runArchiveVideoSearch(plan.nativeKeywords || originalQuery);
+  if (results.length < 6 && plan.detectedLanguage === "bn" && plan.supplementaryEnQuery) {
+    await runArchiveVideoSearch(plan.supplementaryEnQuery);
   }
 
-  return { query, page, providers, results };
+  return { query: originalQuery, detectedLanguage: plan.detectedLanguage, page, providers, results };
 }
 
 // ---------------------------------------------------------------------------
@@ -675,10 +756,12 @@ function parseRssItems(xml: string, publisher: string, topic: string): NewsResul
   return items;
 }
 
-export async function searchNews(params: { query?: string; topic?: string; country?: string }) {
+export async function searchNews(params: { query?: string; topic?: string; country?: string; language?: string }) {
   const topic = (params.topic || "world").toLowerCase();
-  const query = params.query?.trim() ?? "";
-  const cacheKey = `${topic}|${query.toLowerCase()}|${(params.country ?? "").toLowerCase()}`;
+  const query = normalizeQueryUnicode(params.query ?? "");
+  const plan = buildMultilingualSearchPlan(query, sanitizeSupportedLanguage(params.language));
+  const isBangla = plan.detectedLanguage === "bn" || params.language === "bn";
+  const cacheKey = `${topic}|${isBangla ? "bn" : "global"}|${query.toLowerCase()}|${(params.country ?? "").toLowerCase()}`;
   const cached = newsCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data;
@@ -694,14 +777,62 @@ export async function searchNews(params: { query?: string; topic?: string; count
     results.push(item);
   };
 
-  // GDELT DOC 2.0 real-time global news search (fast timeout + cooldown on failure)
-  const gdeltQuery = query
-    ? `${query}${params.country ? ` sourcecountry:${params.country}` : ""}`
+  const tasks: Array<Promise<void>> = [];
+
+  // For Bengali queries or Bengali UI, always include live Bengali news feeds (BBC Bangla + Google News BD)
+  if (isBangla) {
+    const bnFeeds: Array<{ name: string; url: string; prefiltered?: boolean }> = query
+      ? [
+          {
+            name: "Google News বাংলা",
+            url: `https://news.google.com/rss/search?q=${encodeURIComponent(plan.nativeKeywords || query)}&hl=bn&gl=BD&ceid=BD:bn`,
+            prefiltered: true,
+          },
+          { name: "BBC বাংলা", url: "https://feeds.bbci.co.uk/bengali/rss.xml" },
+        ]
+      : [
+          { name: "BBC বাংলা", url: "https://feeds.bbci.co.uk/bengali/rss.xml" },
+          { name: "Google News বাংলা", url: "https://news.google.com/rss?hl=bn&gl=BD&ceid=BD:bn" },
+        ];
+
+    for (const feed of bnFeeds) {
+      tasks.push(
+        fetchTextWithTimeout(feed.url, 4500)
+          .then((xml) => {
+            const parsed = parseRssItems(xml, feed.name, topic);
+            const terms = (plan.nativeKeywords || query)
+              .split(/\s+/)
+              .map((t) => t.trim())
+              .filter((t) => t.length >= 2);
+            const filtered =
+              !query || feed.prefiltered
+                ? parsed
+                : parsed.filter((i) =>
+                    terms.some(
+                      (term) =>
+                        i.title.includes(term) ||
+                        i.snippet.includes(term)
+                    )
+                  );
+            for (const item of filtered) pushUnique(item);
+            if (filtered.length > 0) providers.push(feed.name);
+          })
+          .catch(() => {})
+      );
+    }
+  }
+
+  // GDELT DOC 2.0 real-time global news search (use supplementary English query if Bengali query has one)
+  const gdeltBaseQuery =
+    plan.detectedLanguage === "bn" && plan.supplementaryEnQuery
+      ? plan.supplementaryEnQuery
+      : query;
+  const gdeltQuery = gdeltBaseQuery
+    ? `${gdeltBaseQuery}${params.country ? ` sourcecountry:${params.country}` : ""}`
     : topic === "world"
       ? "international OR global"
       : topic;
 
-  const tasks: Array<Promise<void>> = [];
   if (Date.now() >= gdeltCooldownUntil) {
     tasks.push(
       fetchJsonWithTimeout<{
@@ -746,18 +877,26 @@ export async function searchNews(params: { query?: string; topic?: string; count
   }
 
   const feeds = TOPIC_RSS_FEEDS[topic] ?? TOPIC_RSS_FEEDS.world;
+  const globalFilterTerm =
+    plan.detectedLanguage === "bn" && plan.supplementaryEnQuery
+      ? plan.supplementaryEnQuery.split(/\s+/)[0] || ""
+      : query;
   for (const feed of feeds) {
     tasks.push(
       fetchTextWithTimeout(feed.url, 4500)
         .then((xml) => {
           const parsed = parseRssItems(xml, feed.name, topic);
           const filtered = query
-            ? parsed.filter(
-                (i) =>
-                  i.title.toLowerCase().includes(query.toLowerCase()) ||
-                  i.snippet.toLowerCase().includes(query.toLowerCase())
-              )
-            : parsed;
+            ? globalFilterTerm
+              ? parsed.filter(
+                  (i) =>
+                    i.title.toLowerCase().includes(globalFilterTerm.toLowerCase()) ||
+                    i.snippet.toLowerCase().includes(globalFilterTerm.toLowerCase())
+                )
+              : []
+            : isBangla
+              ? []
+              : parsed;
           for (const item of filtered) pushUnique(item);
           if (filtered.length > 0) providers.push(feed.name);
         })
@@ -766,6 +905,16 @@ export async function searchNews(params: { query?: string; topic?: string; count
   }
 
   await Promise.all(tasks);
+
+  // Rank Bengali-script articles first when the user searched in Bengali
+  if (isBangla) {
+    results.sort((a, b) => {
+      const aBn = hasBengaliScript(a.title) || a.provider.includes("বাংলা") ? 1 : 0;
+      const bBn = hasBengaliScript(b.title) || b.provider.includes("বাংলা") ? 1 : 0;
+      return bBn - aBn;
+    });
+  }
+
   const payload = { query, topic, providers: Array.from(new Set(providers)), results: results.slice(0, 24) };
   if (payload.results.length > 0) {
     newsCache.set(cacheKey, { expiresAt: Date.now() + 2 * 60_000, data: payload });
@@ -800,7 +949,13 @@ function reconstructAbstract(inverted?: Record<string, number[]>): string {
   return words.filter(Boolean).join(" ").trim();
 }
 
-export async function searchAcademic(query: string, page = 1) {
+export async function searchAcademic(query: string, page = 1, language = "en") {
+  const originalQuery = normalizeQueryUnicode(query);
+  const plan = buildMultilingualSearchPlan(originalQuery, sanitizeSupportedLanguage(language));
+  const academicQuery =
+    plan.detectedLanguage === "bn" && plan.supplementaryEnQuery
+      ? plan.supplementaryEnQuery
+      : originalQuery;
   const results: AcademicResult[] = [];
   const providers: string[] = [];
   let openAlexOk = false;
@@ -821,7 +976,7 @@ export async function searchAcademic(query: string, page = 1) {
         abstract_inverted_index?: Record<string, number[]>;
       }>;
     }>(
-      `https://api.openalex.org/works?search=${encodeURIComponent(query)}&page=${page}&per-page=12&mailto=contact@iqraful.search`
+      `https://api.openalex.org/works?search=${encodeURIComponent(academicQuery)}&page=${page}&per-page=12&mailto=contact@iqraful.search`
     )
       .then((data) => {
         for (const w of data.results ?? []) {
@@ -861,7 +1016,7 @@ export async function searchAcademic(query: string, page = 1) {
         }>;
       };
     }>(
-      `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=8&offset=${(page - 1) * 8}&mailto=contact@iqraful.search`
+      `https://api.crossref.org/works?query=${encodeURIComponent(academicQuery)}&rows=8&offset=${(page - 1) * 8}&mailto=contact@iqraful.search`
     )
       .then((data) => {
         for (const item of data.message?.items ?? []) {
@@ -889,7 +1044,7 @@ export async function searchAcademic(query: string, page = 1) {
   if (!openAlexOk) {
     try {
       const xml = await fetchTextWithTimeout(
-        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(query)}&start=${(page - 1) * 8}&max_results=8`,
+        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(academicQuery)}&start=${(page - 1) * 8}&max_results=8`,
         6000
       );
       const entries = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) ?? [];
@@ -921,7 +1076,7 @@ export async function searchAcademic(query: string, page = 1) {
     }
   }
 
-  return { query, page, providers, results };
+  return { query: originalQuery, detectedLanguage: plan.detectedLanguage, page, providers, results };
 }
 
 // ---------------------------------------------------------------------------
@@ -939,41 +1094,70 @@ export interface BookPdfResult {
   provider: string;
 }
 
-export async function searchBooksAndPdf(query: string, mode: "books" | "pdf", page = 1) {
+export async function searchBooksAndPdf(query: string, mode: "books" | "pdf", page = 1, language = "en") {
+  const originalQuery = normalizeQueryUnicode(query);
+  const plan = buildMultilingualSearchPlan(originalQuery, sanitizeSupportedLanguage(language));
+  const nativeTerm = plan.nativeKeywords || originalQuery;
+  const globalTerm =
+    plan.detectedLanguage === "bn" && plan.supplementaryEnQuery
+      ? plan.supplementaryEnQuery
+      : originalQuery;
   const results: BookPdfResult[] = [];
   const providers: string[] = [];
+  const seenUrls = new Set<string>();
+
+  const pushBook = (item: BookPdfResult) => {
+    if (seenUrls.has(item.url)) return;
+    seenUrls.add(item.url);
+    results.push(item);
+  };
 
   if (mode === "books") {
-    try {
-      const ol = await fetchJsonWithTimeout<{
-        docs?: Array<{
-          title?: string;
-          key?: string;
-          author_name?: string[];
-          first_publish_year?: number;
-          isbn?: string[];
-          cover_i?: number;
-          subject?: string[];
-        }>;
-      }>(`https://openlibrary.org/search.json?q=${encodeURIComponent(query)}&page=${page}&limit=16`);
+    const queryOpenLibrary = async (term: string, extraParam = "") => {
+      try {
+        const ol = await fetchJsonWithTimeout<{
+          docs?: Array<{
+            title?: string;
+            key?: string;
+            author_name?: string[];
+            first_publish_year?: number;
+            isbn?: string[];
+            cover_i?: number;
+            subject?: string[];
+          }>;
+        }>(`https://openlibrary.org/search.json?q=${encodeURIComponent(term)}${extraParam}&page=${page}&limit=12`);
 
-      for (const d of ol.docs ?? []) {
-        if (!d.title || !d.key) continue;
-        results.push({
-          title: d.title,
-          url: `https://openlibrary.org${d.key}`,
-          authors: (d.author_name ?? []).slice(0, 4),
-          year: d.first_publish_year ? String(d.first_publish_year) : undefined,
-          isbn: d.isbn?.[0],
-          coverUrl: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-M.jpg` : undefined,
-          format: "book",
-          description: d.subject?.slice(0, 4).join(" · ") || "Cataloged in Open Library.",
-          provider: "Open Library",
-        });
+        for (const d of ol.docs ?? []) {
+          if (!d.title || !d.key) continue;
+          pushBook({
+            title: d.title,
+            url: `https://openlibrary.org${d.key}`,
+            authors: (d.author_name ?? []).slice(0, 4),
+            year: d.first_publish_year ? String(d.first_publish_year) : undefined,
+            isbn: d.isbn?.[0],
+            coverUrl: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-M.jpg` : undefined,
+            format: "book",
+            description: d.subject?.slice(0, 4).join(" · ") || "Cataloged in Open Library.",
+            provider: "Open Library",
+          });
+        }
+        if ((ol.docs ?? []).length > 0 && !providers.includes("Open Library")) providers.push("Open Library");
+      } catch {
+        // Fallback
       }
-      if ((ol.docs ?? []).length > 0) providers.push("Open Library");
-    } catch {
-      // Fallback
+    };
+
+    if (plan.detectedLanguage === "bn") {
+      // Search Bengali-language Open Library books directly first
+      const olBnTerm = nativeTerm === "বই" ? "bengali" : nativeTerm;
+      await Promise.all([
+        queryOpenLibrary(olBnTerm, nativeTerm === "বই" ? "&language=ben" : ""),
+        plan.supplementaryEnQuery && plan.supplementaryEnQuery !== "books"
+          ? queryOpenLibrary(plan.supplementaryEnQuery)
+          : queryOpenLibrary("language:ben"),
+      ]);
+    } else {
+      await queryOpenLibrary(originalQuery);
     }
   }
 
@@ -981,7 +1165,7 @@ export async function searchBooksAndPdf(query: string, mode: "books" | "pdf", pa
   if (mode === "pdf" || results.length < 6) {
     try {
       const xml = await fetchTextWithTimeout(
-        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(query)}&start=${(page - 1) * 10}&max_results=10`
+        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(globalTerm)}&start=${(page - 1) * 10}&max_results=10`
       );
       const entries = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) ?? [];
       for (const entry of entries) {
@@ -994,7 +1178,7 @@ export async function searchBooksAndPdf(query: string, mode: "books" | "pdf", pa
           .slice(0, 4);
         const pdfUrl = idUrl.replace("/abs/", "/pdf/");
         if (title && isSafeHttpUrl(pdfUrl)) {
-          results.push({
+          pushBook({
             title,
             url: pdfUrl,
             authors,
@@ -1005,48 +1189,59 @@ export async function searchBooksAndPdf(query: string, mode: "books" | "pdf", pa
           });
         }
       }
-      if (entries.length > 0) providers.push("arXiv");
+      if (entries.length > 0 && !providers.includes("arXiv")) providers.push("arXiv");
     } catch {
       // Silent
     }
   }
 
-  // Internet Archive Texts/PDFs
-  try {
-    const ia = await fetchJsonWithTimeout<{
-      response?: {
-        docs?: Array<{
-          identifier: string;
-          title?: string;
-          creator?: string | string[];
-          year?: string | number;
-          description?: string | string[];
-        }>;
-      };
-    }>(
-      `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${query}) AND mediatype:texts AND format:PDF`)}&fl[]=identifier,title,creator,year,description&rows=10&page=${page}&output=json`
-    );
-    const docs = ia.response?.docs ?? [];
-    for (const d of docs) {
-      if (!d.identifier || !d.title) continue;
-      const authors = Array.isArray(d.creator) ? d.creator.slice(0, 3) : d.creator ? [d.creator] : [];
-      const desc = Array.isArray(d.description) ? d.description.join(" ") : d.description ?? "";
-      results.push({
-        title: stripTags(d.title),
-        url: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
-        authors: authors.map(stripTags),
-        year: d.year ? String(d.year) : undefined,
-        format: "pdf",
-        description: stripTags(desc).slice(0, 220) || "Public document available on Internet Archive.",
-        provider: "Internet Archive",
-      });
+  // Internet Archive Texts/PDFs (include native Bengali search first when applicable)
+  const runArchiveTextSearch = async (term: string) => {
+    try {
+      const ia = await fetchJsonWithTimeout<{
+        response?: {
+          docs?: Array<{
+            identifier: string;
+            title?: string;
+            creator?: string | string[];
+            year?: string | number;
+            description?: string | string[];
+          }>;
+        };
+      }>(
+        `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${term}) AND mediatype:texts AND format:PDF`)}&fl[]=identifier,title,creator,year,description&rows=10&page=${page}&output=json`
+      );
+      const docs = ia.response?.docs ?? [];
+      for (const d of docs) {
+        if (!d.identifier || !d.title) continue;
+        const authors = Array.isArray(d.creator) ? d.creator.slice(0, 3) : d.creator ? [d.creator] : [];
+        const desc = Array.isArray(d.description) ? d.description.join(" ") : d.description ?? "";
+        pushBook({
+          title: stripTags(d.title),
+          url: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
+          authors: authors.map(stripTags),
+          year: d.year ? String(d.year) : undefined,
+          format: "pdf",
+          description: stripTags(desc).slice(0, 220) || "Public document available on Internet Archive.",
+          provider: "Internet Archive",
+        });
+      }
+      if (docs.length > 0 && !providers.includes("Internet Archive")) providers.push("Internet Archive");
+    } catch {
+      // Silent
     }
-    if (docs.length > 0) providers.push("Internet Archive");
-  } catch {
-    // Silent
+  };
+
+  if (plan.detectedLanguage === "bn") {
+    await runArchiveTextSearch(nativeTerm === "বই" ? "language:ben" : nativeTerm);
+    if (results.length < 8 && plan.supplementaryEnQuery && plan.supplementaryEnQuery !== "books") {
+      await runArchiveTextSearch(plan.supplementaryEnQuery);
+    }
+  } else {
+    await runArchiveTextSearch(originalQuery);
   }
 
-  return { query, mode, page, providers, results };
+  return { query: originalQuery, detectedLanguage: plan.detectedLanguage, mode, page, providers, results };
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,7 +1258,10 @@ export interface MapPlaceResult {
   osmUrl: string;
 }
 
-export async function searchMaps(query: string) {
+export async function searchMaps(query: string, language = "en") {
+  const originalQuery = normalizeQueryUnicode(query);
+  const plan = buildMultilingualSearchPlan(originalQuery, sanitizeSupportedLanguage(language));
+  const acceptLang = plan.detectedLanguage === "bn" ? "bn,en" : plan.detectedLanguage;
   const data = await fetchJsonWithTimeout<
     Array<{
       place_id: number;
@@ -1077,7 +1275,7 @@ export async function searchMaps(query: string) {
       osm_id?: number;
     }>
   >(
-    `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=jsonv2&limit=12&addressdetails=1`
+    `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(originalQuery)}&format=jsonv2&limit=12&addressdetails=1&accept-language=${encodeURIComponent(acceptLang)}`
   );
 
   const results: MapPlaceResult[] = (data ?? []).map((p) => ({
@@ -1092,7 +1290,8 @@ export async function searchMaps(query: string) {
   }));
 
   return {
-    query,
+    query: originalQuery,
+    detectedLanguage: plan.detectedLanguage,
     providers: ["OpenStreetMap Nominatim"],
     results,
   };

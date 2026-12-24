@@ -1,5 +1,6 @@
 import { GoogleGenAI, Modality } from "@google/genai";
 import { isGeminiConfigured } from "./gemini.ts";
+import { buildLiveVoiceLanguagePolicy, sanitizeSupportedLanguage } from "./language.ts";
 
 export const LIVE_MODEL = "gemini-4-live";
 export const LIVE_WS_ENDPOINT =
@@ -42,10 +43,10 @@ function getLiveTokenClient(): GoogleGenAI {
 }
 
 function buildLiveSystemInstruction(language: string): string {
-  const langName = LANG_NAMES[language] ?? "English";
+  const safeLang = sanitizeSupportedLanguage(language);
   return [
     "You are Iqraful Live, the real-time voice assistant for Iqraful Global AI Search.",
-    `Respond naturally in spoken ${langName} unless the user asks you to switch languages.`,
+    buildLiveVoiceLanguagePolicy(safeLang),
     "Keep answers conversational, clear, concise, and helpful for voice listening—avoid long markdown tables, raw URLs, or noisy formatting.",
     "Never invent facts, statistics, or citations; if you are unsure about live real-time data, say so clearly.",
   ].join(" ");

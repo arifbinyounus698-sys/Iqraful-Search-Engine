@@ -154,14 +154,14 @@ export function ResultsView({
         setHasMore((res.results?.length ?? 0) >= 6 && targetPage < 5);
       } else if (category === "images") {
         const res = await apiFetch<{ results: ImageResult[]; providers: string[] }>(
-          `/api/search/images?q=${q}&page=${targetPage}`
+          `/api/search/images?q=${q}&page=${targetPage}&lang=${language}`
         );
         setProviders(res.providers ?? []);
         setImageResults((prev) => (append ? [...prev, ...(res.results ?? [])] : res.results ?? []));
         setHasMore((res.results?.length ?? 0) >= 6 && targetPage < 5);
       } else if (category === "videos") {
         const res = await apiFetch<{ results: VideoResult[]; providers: string[] }>(
-          `/api/search/videos?q=${q}&page=${targetPage}`
+          `/api/search/videos?q=${q}&page=${targetPage}&lang=${language}`
         );
         setProviders(res.providers ?? []);
         setVideoResults((prev) => (append ? [...prev, ...(res.results ?? [])] : res.results ?? []));
@@ -175,21 +175,21 @@ export function ResultsView({
         setHasMore(false);
       } else if (category === "academic") {
         const res = await apiFetch<{ results: AcademicResult[]; providers: string[] }>(
-          `/api/search/academic?q=${q}&page=${targetPage}`
+          `/api/search/academic?q=${q}&page=${targetPage}&lang=${language}`
         );
         setProviders(res.providers ?? []);
         setAcademicResults((prev) => (append ? [...prev, ...(res.results ?? [])] : res.results ?? []));
         setHasMore((res.results?.length ?? 0) >= 6 && targetPage < 5);
       } else if (category === "books" || category === "pdf") {
         const res = await apiFetch<{ results: BookPdfResult[]; providers: string[] }>(
-          `/api/search/${category}?q=${q}&page=${targetPage}`
+          `/api/search/${category}?q=${q}&page=${targetPage}&lang=${language}`
         );
         setProviders(res.providers ?? []);
         setBookPdfResults((prev) => (append ? [...prev, ...(res.results ?? [])] : res.results ?? []));
         setHasMore((res.results?.length ?? 0) >= 6 && targetPage < 5);
       } else if (category === "maps") {
         const res = await apiFetch<{ results: MapPlaceResult[]; providers: string[] }>(
-          `/api/search/maps?q=${q}`
+          `/api/search/maps?q=${q}&lang=${language}`
         );
         setProviders(res.providers ?? []);
         const places = res.results ?? [];
@@ -222,13 +222,17 @@ export function ResultsView({
 
   const summarizeNewsArticle = async (article: NewsResult) => {
     setNewsSummaryModal({ title: article.title, text: "", loading: true });
+    const isBnArticle = /[\u0980-\u09FF]/.test(article.title) || /[\u0980-\u09FF]/.test(query);
+    const effectiveLang = isBnArticle ? "bn" : language;
     try {
       const res = await apiFetch<{ answer: string }>("/api/ai/search", {
         method: "POST",
         body: JSON.stringify({
-          query: `Summarize this news article concisely using only verified information available: "${article.title}" (${article.publisher}).`,
+          query: isBnArticle
+            ? `এই সংবাদটি শুধুমাত্র যাচাইকৃত তথ্যের ভিত্তিতে সংক্ষেপে বাংলায় সারসংক্ষেপ করুন: "${article.title}" (${article.publisher}).`
+            : `Summarize this news article concisely using only verified information available: "${article.title}" (${article.publisher}).`,
           mode: "summarize",
-          language,
+          language: effectiveLang,
           targetUrl: article.url,
         }),
       });

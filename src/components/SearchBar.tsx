@@ -221,12 +221,13 @@ export function SearchBar({
     }
     try {
       const rec = new SpeechRec();
-      rec.lang = getSpeechLang(language);
+      const hasBn = /[\u0980-\u09FF]/.test(query);
+      rec.lang = hasBn ? "bn-BD" : getSpeechLang(language);
       rec.interimResults = false;
       rec.maxAlternatives = 1;
       setListening(true);
       rec.onresult = (event) => {
-        const transcript = event.results?.[0]?.[0]?.transcript?.trim();
+        const transcript = event.results?.[0]?.[0]?.transcript?.normalize("NFC").trim();
         if (transcript) {
           onQueryChange(transcript);
           setListening(false);

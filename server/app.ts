@@ -270,7 +270,7 @@ export function createApp() {
     const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchImages(q, page);
+      const data = await searchImages(q, page, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/images", provider: data.providers.join(", ") || "Wikimedia", durationMs: Date.now() - start, ok: true });
       await maybeLogSearch(req, q, "images", lang, data.providers[0]);
       res.json(data);
@@ -290,7 +290,7 @@ export function createApp() {
     const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchVideos(q, page);
+      const data = await searchVideos(q, page, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/videos", provider: data.providers.join(", ") || "Internet Archive", durationMs: Date.now() - start, ok: true });
       await maybeLogSearch(req, q, "videos", lang, data.providers[0]);
       res.json(data);
@@ -310,7 +310,7 @@ export function createApp() {
     const country = typeof req.query.country === "string" ? req.query.country.slice(0, 40) : undefined;
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchNews({ query: q, topic, country });
+      const data = await searchNews({ query: q, topic, country, language: lang });
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/news", provider: data.providers.join(", ") || "GDELT", durationMs: Date.now() - start, ok: true });
       if (q) await maybeLogSearch(req, q, "news", lang, data.providers[0]);
       res.json(data);
@@ -330,7 +330,7 @@ export function createApp() {
     const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchAcademic(q, page);
+      const data = await searchAcademic(q, page, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/academic", provider: data.providers.join(", ") || "OpenAlex", durationMs: Date.now() - start, ok: true });
       await maybeLogSearch(req, q, "academic", lang, data.providers[0]);
       res.json(data);
@@ -350,7 +350,7 @@ export function createApp() {
     const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchBooksAndPdf(q, "books", page);
+      const data = await searchBooksAndPdf(q, "books", page, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/books", provider: data.providers.join(", ") || "Open Library", durationMs: Date.now() - start, ok: true });
       await maybeLogSearch(req, q, "books", lang, data.providers[0]);
       res.json(data);
@@ -367,7 +367,7 @@ export function createApp() {
     const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchBooksAndPdf(q, "pdf", page);
+      const data = await searchBooksAndPdf(q, "pdf", page, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/pdf", provider: data.providers.join(", ") || "arXiv", durationMs: Date.now() - start, ok: true });
       await maybeLogSearch(req, q, "pdf", lang, data.providers[0]);
       res.json(data);
@@ -386,7 +386,7 @@ export function createApp() {
     if (!q) return res.status(400).json({ error: "Location query is required." });
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchMaps(q);
+      const data = await searchMaps(q, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/maps", provider: "Nominatim", durationMs: Date.now() - start, ok: true });
       await maybeLogSearch(req, q, "maps", lang, "OpenStreetMap Nominatim");
       res.json(data);

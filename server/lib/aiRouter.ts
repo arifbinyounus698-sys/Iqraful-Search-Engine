@@ -17,6 +17,13 @@ import {
   type Citation,
   type DocumentSummaryStyle,
 } from "./gemini.ts";
+import {
+  buildLanguagePolicyInstruction,
+  buildMultilingualSearchPlan,
+  normalizeQueryUnicode,
+  resolveResponseLanguage,
+  type SupportedLanguage,
+} from "./language.ts";
 
 export type AiProviderId = "gemini" | "groq" | "openrouter";
 
@@ -340,10 +347,11 @@ async function retrieveWebEvidence(query: string, language: string, maxMs = 3500
   items: EvidenceItem[];
   sourceLabel: string;
 }> {
-  const trimmed = query.trim().slice(0, 260);
+  const plan = buildMultilingualSearchPlan(query, (["en", "bn", "ar", "hi", "ur"].includes(language) ? language : "en") as SupportedLanguage);
+  const trimmed = plan.originalQuery.slice(0, 260);
   if (!trimmed) return { items: [], sourceLabel: "none" };
 
-  // 1. Tavily Retrieval (if configured)
+  // 1. Tavily Retrieval (if configured) — preserve original query first
   const tavilyKey = process.env.TAVILY_API_KEY?.trim();
   if (tavilyKey) {
     try {
@@ -358,7 +366,7 @@ async function retrieveWebEvidence(query: string, language: string, maxMs = 3500
             api_key: tavilyKey,
             query: trimmed,
             max_results: 6,
-            include_answer: false, // Tavily is used for web evidence retrieval only
+            include_answer: false,
           }),
         },
         maxMs
@@ -382,42 +390,69 @@ async function retrieveWebEvidence(query: string, language: string, maxMs = 3500
     }
   }
 
-  // 2. Free Open Web Retrieval (Wikipedia + DuckDuckGo Instant Answer)
-  const wikiLang = ["en", "bn", "ar", "hi", "ur"].includes(language) ? language : "en";
+  // 2. Free Open Web Retrieval (Native-language Wikipedia first + supplementary English sources when helpful)
+  const wikiLang = plan.detectedLanguage;
+  const nativeSearchTerm = plan.nativeKeywords || trimmed;
   const items: EvidenceItem[] = [];
   const seen = new Set<string>();
+  const wikiTasks: Array<Promise<void>> = [];
 
-  await Promise.all([
+  const pushWikiItems = (
+    targetLang: string,
+    data: { query?: { search?: Array<{ title?: string; snippet?: string; pageid?: number }> } },
+    limit: number
+  ) => {
+    for (const s of (data.query?.search ?? []).slice(0, limit)) {
+      if (!s.title || !s.pageid) continue;
+      const url = `https://${targetLang}.wikipedia.org/?curid=${s.pageid}`;
+      if (seen.has(url)) continue;
+      seen.add(url);
+      items.push({
+        title: s.title,
+        url,
+        domain: `${targetLang}.wikipedia.org`,
+        snippet: (s.snippet ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 350),
+      });
+    }
+  };
+
+  // Always query native-language Wikipedia using the original query / native keywords
+  wikiTasks.push(
     fetchJsonWithAbort<{
       query?: { search?: Array<{ title?: string; snippet?: string; pageid?: number }> };
     }>(
-      `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch=${encodeURIComponent(trimmed)}`,
+      `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&format=json&utf8=1&srlimit=4&srsearch=${encodeURIComponent(nativeSearchTerm)}`,
       { headers: { "User-Agent": "IqrafulGlobalSearch/1.0" } },
       Math.min(maxMs, 2800)
     )
-      .then(({ data }) => {
-        for (const s of data.query?.search ?? []) {
-          if (!s.title || !s.pageid) continue;
-          const url = `https://${wikiLang}.wikipedia.org/?curid=${s.pageid}`;
-          if (seen.has(url)) continue;
-          seen.add(url);
-          items.push({
-            title: s.title,
-            url,
-            domain: `${wikiLang}.wikipedia.org`,
-            snippet: (s.snippet ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 350),
-          });
-        }
-      })
-      .catch(() => {}),
+      .then(({ data }) => pushWikiItems(wikiLang, data, 4))
+      .catch(() => {})
+  );
 
+  // For Bengali queries with a genuine supplementary English concept query, fetch global English evidence in parallel
+  if (plan.detectedLanguage === "bn" && plan.supplementaryEnQuery) {
+    wikiTasks.push(
+      fetchJsonWithAbort<{
+        query?: { search?: Array<{ title?: string; snippet?: string; pageid?: number }> };
+      }>(
+        `https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&utf8=1&srlimit=3&srsearch=${encodeURIComponent(plan.supplementaryEnQuery)}`,
+        { headers: { "User-Agent": "IqrafulGlobalSearch/1.0" } },
+        Math.min(maxMs, 2800)
+      )
+        .then(({ data }) => pushWikiItems("en", data, 3))
+        .catch(() => {})
+    );
+  }
+
+  const ddgQuery = plan.supplementaryEnQuery || trimmed;
+  wikiTasks.push(
     fetchJsonWithAbort<{
       AbstractText?: string;
       AbstractURL?: string;
       Heading?: string;
       RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
     }>(
-      `https://api.duckduckgo.com/?q=${encodeURIComponent(trimmed)}&format=json&no_html=1&skip_disambig=1`,
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(ddgQuery)}&format=json&no_html=1&skip_disambig=1`,
       { headers: { "User-Agent": "IqrafulGlobalSearch/1.0" } },
       Math.min(maxMs, 2800)
     )
@@ -443,12 +478,19 @@ async function retrieveWebEvidence(query: string, language: string, maxMs = 3500
           }
         }
       })
-      .catch(() => {}),
-  ]);
+      .catch(() => {})
+  );
+
+  await Promise.all(wikiTasks);
 
   return {
-    items: items.slice(0, 6),
-    sourceLabel: items.length > 0 ? "Wikipedia + DuckDuckGo Retrieval" : "none",
+    items: items.slice(0, 7),
+    sourceLabel:
+      items.length > 0
+        ? plan.detectedLanguage === "bn"
+          ? "Bengali + Global Wikipedia Retrieval"
+          : "Wikipedia + DuckDuckGo Retrieval"
+        : "none",
   };
 }
 
@@ -579,10 +621,11 @@ function buildOpenAiMessages(params: {
   userPrompt: string;
   history?: Array<{ role: "user" | "assistant"; content: string }>;
   evidence: EvidenceItem[];
+  responseLanguage?: SupportedLanguage;
 }) {
   const evidenceBlock =
     params.evidence.length > 0
-      ? `\n\nRetrieved web evidence (cite using [1], [2], etc. ONLY when supported; never invent URLs or facts not in these sources):\n${params.evidence
+      ? `\n\nRetrieved web evidence (cite using [1], [2], etc. ONLY when supported; never invent URLs or facts not in these sources. Even if some sources are in English, write your final answer strictly in the required response language):\n${params.evidence
           .map((e, i) => `[${i + 1}] ${e.title} (${e.domain}) — ${e.snippet}`)
           .join("\n")}`
       : "\n\nNote: Live web search grounding was unavailable for this fallback turn. Be transparent if a question depends on breaking real-time events or prices.";
@@ -592,9 +635,22 @@ function buildOpenAiMessages(params: {
   ];
 
   for (const h of (params.history ?? []).slice(-8)) {
-    msgs.push({ role: h.role, content: h.content.slice(0, 3500) });
+    msgs.push({ role: h.role, content: h.content.normalize("NFC").slice(0, 3500) });
   }
-  msgs.push({ role: "user", content: params.userPrompt });
+
+  // Reinforce native script response right before the user turn for Groq/OpenRouter models
+  const langReminder =
+    params.responseLanguage === "bn"
+      ? "\n\n[নির্দেশনা: উত্তরটি অবশ্যই স্বাভাবিক ও শুদ্ধ বাংলাদেশি বাংলায় (বাংলা ইউনিকোডে) লিখুন। বাংলা শব্দ ইংরেজি অক্ষরে (transliterate) লিখবেন না।]"
+      : params.responseLanguage === "ar"
+        ? "\n\n[Respond strictly in natural Arabic script.]"
+        : params.responseLanguage === "hi"
+          ? "\n\n[Respond strictly in natural Hindi (Devanagari script).]"
+          : params.responseLanguage === "ur"
+            ? "\n\n[Respond strictly in natural Urdu script.]"
+            : "";
+
+  msgs.push({ role: "user", content: `${params.userPrompt}${langReminder}` });
   return msgs;
 }
 
@@ -604,6 +660,7 @@ async function callGroq(params: {
   history?: Array<{ role: "user" | "assistant"; content: string }>;
   evidence: EvidenceItem[];
   timeoutMs: number;
+  responseLanguage?: SupportedLanguage;
 }): Promise<{ answer: string; model: string }> {
   const apiKey = process.env.GROQ_API_KEY?.trim();
   if (!apiKey) throw new Error("GROQ_API_KEY is not configured.");
@@ -639,6 +696,7 @@ async function callOpenRouter(params: {
   history?: Array<{ role: "user" | "assistant"; content: string }>;
   evidence: EvidenceItem[];
   timeoutMs: number;
+  responseLanguage?: SupportedLanguage;
 }): Promise<{ answer: string; model: string }> {
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!apiKey) throw new Error("OPENROUTER_API_KEY is not configured.");
@@ -710,6 +768,8 @@ export interface MultiProviderAiResult {
   groundedBy: string;
   mode: AiMode;
   language: string;
+  originalQuery?: string;
+  detectedLanguage?: SupportedLanguage;
   latencyMs: number;
   attemptedProviders: AttemptedProviderResult[];
 }
@@ -723,15 +783,21 @@ export async function runMultiProviderAiSearch(params: {
   requestSource?: string;
 }): Promise<MultiProviderAiResult> {
   const mode: AiMode = params.mode ?? "overview";
-  const language = params.language ?? "en";
+  const originalQuery = normalizeQueryUnicode(params.query);
+  const detection = resolveResponseLanguage({
+    query: originalQuery,
+    uiLanguage: params.language,
+    history: params.history,
+  });
+  const language: SupportedLanguage = detection.explicitTargetLanguage ?? detection.language;
   const requestSource = params.requestSource ?? "ai_search";
   const startedAt = Date.now();
   const globalDeadline = startedAt + GLOBAL_AI_BUDGET_MS;
   const order = getAiProviderOrder();
   const attempted: AttemptedProviderResult[] = [];
 
-  const systemInstruction = buildSystemInstruction(mode, language);
-  let promptText = params.query.trim();
+  const systemInstruction = buildSystemInstruction(mode, language, detection);
+  let promptText = originalQuery;
   if (params.targetUrl && isSafeHttpUrl(params.targetUrl)) {
     promptText = `Source URL to examine: ${params.targetUrl}\n\nUser request: ${promptText}`;
   }
@@ -744,7 +810,7 @@ export async function runMultiProviderAiSearch(params: {
       cachedEvidence = { items: [], sourceLabel: "none" };
       return cachedEvidence;
     }
-    cachedEvidence = await retrieveWebEvidence(params.query, language, Math.min(3500, remaining - 3000));
+    cachedEvidence = await retrieveWebEvidence(originalQuery, detection.language, Math.min(3500, remaining - 3000));
     return cachedEvidence;
   };
 
@@ -778,6 +844,8 @@ export async function runMultiProviderAiSearch(params: {
       if (providerId === "gemini") {
         const res = await runAiSearch({
           ...params,
+          query: originalQuery,
+          language,
           timeoutMs: perProviderTimeout,
         });
         const latencyMs = Date.now() - providerStart;
@@ -804,6 +872,8 @@ export async function runMultiProviderAiSearch(params: {
           groundedBy: "Google Search Grounding",
           mode,
           language,
+          originalQuery,
+          detectedLanguage: detection.language,
           latencyMs: Date.now() - startedAt,
           attemptedProviders: attempted,
         };
@@ -824,6 +894,7 @@ export async function runMultiProviderAiSearch(params: {
               history: params.history,
               evidence: evidence.items,
               timeoutMs: postEvidenceTimeout,
+              responseLanguage: language,
             })
           : await callOpenRouter({
               systemInstruction,
@@ -831,6 +902,7 @@ export async function runMultiProviderAiSearch(params: {
               history: params.history,
               evidence: evidence.items,
               timeoutMs: postEvidenceTimeout,
+              responseLanguage: language,
             });
 
       const latencyMs = Date.now() - providerStart;
@@ -864,6 +936,8 @@ export async function runMultiProviderAiSearch(params: {
         groundedBy: evidence.sourceLabel !== "none" ? evidence.sourceLabel : "Model knowledge (no live web evidence retrieved)",
         mode,
         language,
+        originalQuery,
+        detectedLanguage: detection.language,
         latencyMs: Date.now() - startedAt,
         attemptedProviders: attempted,
       };
@@ -895,7 +969,7 @@ export async function runMultiProviderAiSearch(params: {
         await new Promise((r) => setTimeout(r, 250));
         const retryStart = Date.now();
         try {
-          const retryRes = await runAiSearch({ ...params, timeoutMs: 7000 });
+          const retryRes = await runAiSearch({ ...params, query: originalQuery, language, timeoutMs: 7000 });
           markSuccess("gemini", retryRes.model, Date.now() - providerStart);
           logAiDiagnostic({
             provider: "gemini",
@@ -919,6 +993,8 @@ export async function runMultiProviderAiSearch(params: {
             groundedBy: "Google Search Grounding",
             mode,
             language,
+            originalQuery,
+            detectedLanguage: detection.language,
             latencyMs: Date.now() - startedAt,
             attemptedProviders: attempted,
           };
@@ -995,7 +1071,13 @@ export async function runMultiProviderDocumentSummary(params: {
   const startedAt = Date.now();
   const globalDeadline = startedAt + GLOBAL_AI_BUDGET_MS;
   const order = getAiProviderOrder();
-  const langName = LANG_NAMES[params.language ?? "en"] ?? "English";
+  const detection = resolveResponseLanguage({
+    query: params.title,
+    uiLanguage: params.language,
+    documentText: params.text,
+  });
+  const effectiveLang: SupportedLanguage = detection.explicitTargetLanguage ?? detection.language;
+  const languagePolicy = buildLanguagePolicyInstruction(detection);
   const configured = order.filter((id) => runtimeState[id].configured());
 
   if (configured.length === 0) {
@@ -1004,8 +1086,8 @@ export async function runMultiProviderDocumentSummary(params: {
     throw err;
   }
 
-  const systemInstruction = `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided excerpt. Never invent citations or numbers not in the text. Style: ${params.style ?? "executive"}.`;
-  const userPrompt = `Title: ${params.title}\n${params.authors?.length ? `Authors: ${params.authors.join(", ")}\n` : ""}${params.year ? `Year: ${params.year}\n` : ""}\nExcerpt:\n"""\n${params.text.trim().slice(0, 20_000)}\n"""\n\nSummarize strictly based on the excerpt above.`;
+  const systemInstruction = `You are Iqraful Document Summarizer. Respond in clean Markdown. Base your summary strictly on the provided excerpt. Never invent citations or numbers not in the text.\n\n${languagePolicy}\n\nStyle: ${params.style ?? "executive"}.`;
+  const userPrompt = `Title: ${params.title}\n${params.authors?.length ? `Authors: ${params.authors.join(", ")}\n` : ""}${params.year ? `Year: ${params.year}\n` : ""}\nExcerpt:\n"""\n${params.text.normalize("NFC").trim().slice(0, 20_000)}\n"""\n\nSummarize strictly based on the excerpt above.`;
 
   const ready = configured.filter((id) => !isCircuitOpen(id));
   const queue =
@@ -1021,7 +1103,7 @@ export async function runMultiProviderDocumentSummary(params: {
     const timeoutMs = Math.min(PROVIDER_TIMEOUT_MS[id], remaining - 500);
     try {
       if (id === "gemini") {
-        const res = await runDocumentSummary({ ...params, timeoutMs });
+        const res = await runDocumentSummary({ ...params, language: effectiveLang, timeoutMs });
         const durationMs = Date.now() - tStart;
         markSuccess("gemini", res.model, durationMs);
         logAiDiagnostic({
@@ -1037,8 +1119,8 @@ export async function runMultiProviderDocumentSummary(params: {
       }
       const res =
         id === "groq"
-          ? await callGroq({ systemInstruction, userPrompt, evidence: [], timeoutMs })
-          : await callOpenRouter({ systemInstruction, userPrompt, evidence: [], timeoutMs });
+          ? await callGroq({ systemInstruction, userPrompt, evidence: [], timeoutMs, responseLanguage: effectiveLang })
+          : await callOpenRouter({ systemInstruction, userPrompt, evidence: [], timeoutMs, responseLanguage: effectiveLang });
       const durationMs = Date.now() - tStart;
       markSuccess(id, res.model, durationMs);
       logAiDiagnostic({
@@ -1056,7 +1138,7 @@ export async function runMultiProviderDocumentSummary(params: {
         provider: id,
         providerLabel: PROVIDER_LABELS[id],
         style: params.style ?? "executive",
-        language: params.language ?? "en",
+        language: effectiveLang,
       };
     } catch (err) {
       const durationMs = Date.now() - tStart;
