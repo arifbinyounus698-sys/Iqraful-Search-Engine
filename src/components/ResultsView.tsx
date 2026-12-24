@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   Bookmark,
   BookOpen,
@@ -123,14 +123,21 @@ export function ResultsView({
   const [newsSummaryModal, setNewsSummaryModal] = useState<{ title: string; text: string; loading: boolean } | null>(null);
   const [activePdf, setActivePdf] = useState<PdfViewerDocument | null>(null);
   const [feedbackSent, setFeedbackSent] = useState(false);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const loadResults = async (targetPage = 1, append = false) => {
     if (category === "ai") return;
     if (category !== "news" && !query.trim()) {
+      activeAbortRef.current?.abort();
       setProviders([]);
       setError(null);
       return;
     }
+
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    const { signal } = controller;
 
     setLoading(true);
     setError(null);
@@ -145,8 +152,10 @@ export function ResultsView({
           aiOverview?: string;
           relatedSearches?: string[];
         }>(
-          `/api/search/web?q=${q}&lang=${language}&page=${targetPage}&domain=${encodeURIComponent(domainFilter)}&date=${encodeURIComponent(dateFilter)}`
+          `/api/search/web?q=${q}&lang=${language}&page=${targetPage}&domain=${encodeURIComponent(domainFilter)}&date=${encodeURIComponent(dateFilter)}`,
+          { signal }
         );
+        if (signal.aborted) return;
         setProviders(res.providers ?? []);
         setWebOverview(res.aiOverview);
         setRelatedSearches(res.relatedSearches ?? []);
@@ -154,43 +163,55 @@ export function ResultsView({
         setHasMore((res.results?.length ?? 0) >= 6 && targetPage < 5);
       } else if (category === "images") {
         const res = await apiFetch<{ results: ImageResult[]; providers: string[] }>(
-          `/api/search/images?q=${q}&page=${targetPage}&lang=${language}`
+          `/api/search/images?q=${q}&page=${targetPage}&lang=${language}`,
+          { signal }
         );
+        if (signal.aborted) return;
         setProviders(res.providers ?? []);
         setImageResults((prev) => (append ? [...prev, ...(res.results ?? [])] : res.results ?? []));
         setHasMore((res.results?.length ?? 0) >= 6 && targetPage < 5);
       } else if (category === "videos") {
         const res = await apiFetch<{ results: VideoResult[]; providers: string[] }>(
-          `/api/search/videos?q=${q}&page=${targetPage}&lang=${language}`
+          `/api/search/videos?q=${q}&page=${targetPage}&lang=${language}`,
+          { signal }
         );
+        if (signal.aborted) return;
         setProviders(res.providers ?? []);
         setVideoResults((prev) => (append ? [...prev, ...(res.results ?? [])] : res.results ?? []));
         setHasMore((res.results?.length ?? 0) >= 6 && targetPage < 5);
       } else if (category === "news") {
         const res = await apiFetch<{ results: NewsResult[]; providers: string[] }>(
-          `/api/search/news?q=${q}&topic=${encodeURIComponent(newsTopic)}&lang=${language}`
+          `/api/search/news?q=${q}&topic=${encodeURIComponent(newsTopic)}&lang=${language}`,
+          { signal }
         );
+        if (signal.aborted) return;
         setProviders(res.providers ?? []);
         setNewsResults(res.results ?? []);
         setHasMore(false);
       } else if (category === "academic") {
         const res = await apiFetch<{ results: AcademicResult[]; providers: string[] }>(
-          `/api/search/academic?q=${q}&page=${targetPage}&lang=${language}`
+          `/api/search/academic?q=${q}&page=${targetPage}&lang=${language}`,
+          { signal }
         );
+        if (signal.aborted) return;
         setProviders(res.providers ?? []);
         setAcademicResults((prev) => (append ? [...prev, ...(res.results ?? [])] : res.results ?? []));
         setHasMore((res.results?.length ?? 0) >= 6 && targetPage < 5);
       } else if (category === "books" || category === "pdf") {
         const res = await apiFetch<{ results: BookPdfResult[]; providers: string[] }>(
-          `/api/search/${category}?q=${q}&page=${targetPage}&lang=${language}`
+          `/api/search/${category}?q=${q}&page=${targetPage}&lang=${language}`,
+          { signal }
         );
+        if (signal.aborted) return;
         setProviders(res.providers ?? []);
         setBookPdfResults((prev) => (append ? [...prev, ...(res.results ?? [])] : res.results ?? []));
         setHasMore((res.results?.length ?? 0) >= 6 && targetPage < 5);
       } else if (category === "maps") {
         const res = await apiFetch<{ results: MapPlaceResult[]; providers: string[] }>(
-          `/api/search/maps?q=${q}&lang=${language}`
+          `/api/search/maps?q=${q}&lang=${language}`,
+          { signal }
         );
+        if (signal.aborted) return;
         setProviders(res.providers ?? []);
         const places = res.results ?? [];
         setMapResults(places);
@@ -201,22 +222,29 @@ export function ResultsView({
           summary: string;
           providers: string[];
           requiresMerchantKey: boolean;
-        }>(`/api/search/shopping?q=${q}&lang=${language}`);
+        }>(`/api/search/shopping?q=${q}&lang=${language}`, { signal });
+        if (signal.aborted) return;
         setProviders(res.providers ?? []);
         setShoppingResults(res.products ?? []);
         setShoppingSummary(res.summary ?? "");
         setShoppingNeedsKey(Boolean(res.requiresMerchantKey));
       }
     } catch (err) {
+      if ((err as Error).name === "AbortError" || signal.aborted) return;
       setError((err as Error).message || "Search failed. Please try again.");
     } finally {
-      setLoading(false);
+      if (activeAbortRef.current === controller) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     setPage(1);
     void loadResults(1, false);
+    return () => {
+      activeAbortRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, category, language, newsTopic, dateFilter]);
 

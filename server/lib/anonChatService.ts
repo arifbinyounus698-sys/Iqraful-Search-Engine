@@ -523,6 +523,13 @@ export async function getPublicChatConfig() {
   };
 }
 
+const STATS_CACHE_TTL_MS = 10_000;
+let liveStatsCache: {
+  expiresAt: number;
+  data: { onlineCount: number; waitingCount: number; activeRooms: number };
+} | null = null;
+let liveStatsInFlight: Promise<{ onlineCount: number; waitingCount: number; activeRooms: number }> | null = null;
+
 export async function getLiveStats(): Promise<{
   onlineCount: number;
   waitingCount: number;
@@ -530,22 +537,35 @@ export async function getLiveStats(): Promise<{
 }> {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    try {
-      const admin = getSupabaseAdmin()!;
-      const activeCutoff = new Date(Date.now() - HEARTBEAT_ACTIVE_MS).toISOString();
-      const [onlineRes, waitingRes, roomsRes] = await Promise.all([
-        admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).gt("last_heartbeat", activeCutoff).neq("status", "ended"),
-        admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).eq("status", "waiting").gt("last_heartbeat", activeCutoff),
-        admin.from("anon_chat_rooms").select("id", { count: "exact", head: true }).eq("status", "active"),
-      ]);
-      return {
-        onlineCount: onlineRes.count ?? 0,
-        waitingCount: waitingRes.count ?? 0,
-        activeRooms: roomsRes.count ?? 0,
-      };
-    } catch {
-      // Fallback below
+    if (liveStatsCache && liveStatsCache.expiresAt > Date.now()) {
+      return liveStatsCache.data;
     }
+    if (liveStatsInFlight) {
+      return liveStatsInFlight;
+    }
+    liveStatsInFlight = (async () => {
+      try {
+        const admin = getSupabaseAdmin()!;
+        const activeCutoff = new Date(Date.now() - HEARTBEAT_ACTIVE_MS).toISOString();
+        const [onlineRes, waitingRes, roomsRes] = await Promise.all([
+          admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).gt("last_heartbeat", activeCutoff).neq("status", "ended"),
+          admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).eq("status", "waiting").gt("last_heartbeat", activeCutoff),
+          admin.from("anon_chat_rooms").select("id", { count: "exact", head: true }).eq("status", "active"),
+        ]);
+        const result = {
+          onlineCount: onlineRes.count ?? 0,
+          waitingCount: waitingRes.count ?? 0,
+          activeRooms: roomsRes.count ?? 0,
+        };
+        liveStatsCache = { expiresAt: Date.now() + STATS_CACHE_TTL_MS, data: result };
+        return result;
+      } catch {
+        return liveStatsCache?.data ?? { onlineCount: 0, waitingCount: 0, activeRooms: 0 };
+      } finally {
+        liveStatsInFlight = null;
+      }
+    })();
+    return liveStatsInFlight;
   }
 
   sweepLocalState();
@@ -602,19 +622,20 @@ export async function initOrResumeSession(params: {
     if (verifiedSid) {
       const { data: existing } = await admin
         .from("anon_chat_sessions")
-        .select("*")
+        .select("id, alias, country_code, country_label, preferred_language, status, current_room_id, inbox_channel")
         .eq("id", verifiedSid)
         .maybeSingle();
 
       if (existing && existing.status !== "ended") {
         const nowIso = new Date().toISOString();
         const expiresIso = new Date(Date.now() + SESSION_TTL_MS).toISOString();
-        await admin
-          .from("anon_chat_sessions")
-          .update({ last_heartbeat: nowIso, expires_at: expiresIso })
-          .eq("id", verifiedSid);
-
-        const synced = await syncSessionState(verifiedSid);
+        const [, synced] = await Promise.all([
+          admin
+            .from("anon_chat_sessions")
+            .update({ last_heartbeat: nowIso, expires_at: expiresIso })
+            .eq("id", verifiedSid),
+          syncSessionState(verifiedSid, existing),
+        ]);
         const inboxTopic = buildInboxTopic(existing.id, existing.inbox_channel);
         return {
           sessionToken: signSessionToken(existing.id),
@@ -746,15 +767,26 @@ export async function initOrResumeSession(params: {
 // ---------------------------------------------------------------------------
 // 2. Authoritative State Sync & Reconnect Recovery
 // ---------------------------------------------------------------------------
-export async function syncSessionState(sessionId: string) {
+export async function syncSessionState(
+  sessionId: string,
+  preloadedSession?: {
+    id: string;
+    status: string;
+    current_room_id: string | null;
+  }
+) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
     const admin = getSupabaseAdmin()!;
-    const { data: session } = await admin
-      .from("anon_chat_sessions")
-      .select("*")
-      .eq("id", sessionId)
-      .maybeSingle();
+    const session = preloadedSession
+      ? preloadedSession
+      : (
+          await admin
+            .from("anon_chat_sessions")
+            .select("id, status, current_room_id")
+            .eq("id", sessionId)
+            .maybeSingle()
+        ).data;
 
     if (!session) {
       return {
@@ -767,22 +799,28 @@ export async function syncSessionState(sessionId: string) {
       };
     }
 
-    // Refresh heartbeat cleanly
-    await admin
-      .from("anon_chat_sessions")
-      .update({
-        last_heartbeat: new Date().toISOString(),
-        expires_at: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
-      })
-      .eq("id", sessionId);
+    // Refresh heartbeat only when not already refreshed by caller (e.g. initOrResumeSession)
+    const heartbeatPromise = preloadedSession
+      ? Promise.resolve()
+      : admin
+          .from("anon_chat_sessions")
+          .update({
+            last_heartbeat: new Date().toISOString(),
+            expires_at: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
+          })
+          .eq("id", sessionId);
 
     if (session.status === "matched" && session.current_room_id) {
-      const { data: room } = await admin
-        .from("anon_chat_rooms")
-        .select("*")
-        .eq("id", session.current_room_id)
-        .eq("status", "active")
-        .maybeSingle();
+      const [, roomRes] = await Promise.all([
+        heartbeatPromise,
+        admin
+          .from("anon_chat_rooms")
+          .select("id, session_a, session_b, channel_secret, status")
+          .eq("id", session.current_room_id)
+          .eq("status", "active")
+          .maybeSingle(),
+      ]);
+      const room = roomRes.data;
 
       if (room) {
         const partnerId = room.session_a === sessionId ? room.session_b : room.session_a;
@@ -829,6 +867,7 @@ export async function syncSessionState(sessionId: string) {
       };
     }
 
+    await heartbeatPromise;
     return {
       status: session.status as ChatStatus,
       roomId: null,
@@ -1163,16 +1202,15 @@ export async function sendChatMessage(params: {
       throw new Error("Failed to deliver message.");
     }
 
-    await admin
-      .from("anon_chat_sessions")
-      .update({ last_heartbeat: createdAt })
-      .eq("id", params.sessionId);
-
     const channelSecret = buildRoomSecretFallback(room.id, room.channel_secret);
     const topic = buildRoomTopic(room.id, channelSecret);
 
     // Broadcast to private room channel — NEVER expose sender session ID to clients!
     const senderTag = crypto.createHmac("sha256", channelSecret).update(params.sessionId).digest("hex").slice(0, 16);
+    void admin
+      .from("anon_chat_sessions")
+      .update({ last_heartbeat: createdAt })
+      .eq("id", params.sessionId);
     void broadcastRealtimeEvent(topic, "message:new", {
       roomId: room.id,
       id: msgId,

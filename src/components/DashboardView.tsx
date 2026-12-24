@@ -98,7 +98,15 @@ export function DashboardView({
             <h1 className="font-display text-xl font-bold">Your Iqraful Dashboard</h1>
           </div>
           <div className="p-8 space-y-5">
-            <div className="iq-assistant-avatar-art mx-auto h-20 w-20 rounded-full ring-2 ring-cyan-300 shadow-lg" />
+            <img
+              src="/assets/aistudio/iqraful-avatar.webp"
+              alt="Iqraful AI Assistant"
+              width={80}
+              height={80}
+              loading="lazy"
+              decoding="async"
+              className="mx-auto h-20 w-20 rounded-full object-cover ring-2 ring-cyan-300 shadow-lg"
+            />
             <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">
               Public search is always open without an account. Sign in to save searches, manage bookmarks, review AI research conversations, and sync preferences.
             </p>

@@ -205,6 +205,40 @@ const providerCounts = new Map<string, number>();
 let claimedAdminHash: string | null = null;
 const revokedTokens = new Set<string>();
 
+// Bounded in-memory cache for verified Bearer tokens (keyed by SHA-256 digest, never raw token)
+const TOKEN_CACHE_TTL_MS = 60_000;
+const TOKEN_CACHE_MAX = 200;
+const tokenUserCache = new Map<string, { expiresAt: number; user: AppUser }>();
+
+function hashTokenKey(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function getCachedUserForToken(token: string): AppUser | null {
+  const key = hashTokenKey(token);
+  const entry = tokenUserCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    tokenUserCache.delete(key);
+    return null;
+  }
+  return entry.user;
+}
+
+function setCachedUserForToken(token: string, user: AppUser) {
+  if (tokenUserCache.size >= TOKEN_CACHE_MAX) {
+    const oldestKey = tokenUserCache.keys().next().value;
+    if (oldestKey) tokenUserCache.delete(oldestKey);
+  }
+  tokenUserCache.set(hashTokenKey(token), { expiresAt: Date.now() + TOKEN_CACHE_TTL_MS, user });
+}
+
+function invalidateCachedUsersById(userId: string) {
+  for (const [key, entry] of tokenUserCache.entries()) {
+    if (entry.user.id === userId) tokenUserCache.delete(key);
+  }
+}
+
 export function recordTelemetry(event: TelemetryEvent) {
   telemetryEvents.unshift(event);
   if (telemetryEvents.length > 250) telemetryEvents.length = 250;
@@ -389,6 +423,9 @@ export async function resolveUserFromToken(authHeader?: string): Promise<AppUser
   if (!token || revokedTokens.has(token)) return null;
 
   if (isSupabaseConfigured()) {
+    const cached = getCachedUserForToken(token);
+    if (cached) return cached;
+
     const admin = getSupabaseAdmin()!;
     const { data, error } = await admin.auth.getUser(token);
     if (error || !data.user) return null;
@@ -397,7 +434,7 @@ export async function resolveUserFromToken(authHeader?: string): Promise<AppUser
       .select("display_name, role, preferred_language, created_at")
       .eq("id", data.user.id)
       .maybeSingle();
-    return {
+    const resolved: AppUser = {
       id: data.user.id,
       email: data.user.email ?? "",
       displayName: profile?.display_name || (data.user.email ?? "").split("@")[0],
@@ -405,6 +442,8 @@ export async function resolveUserFromToken(authHeader?: string): Promise<AppUser
       preferredLanguage: profile?.preferred_language || "en",
       createdAt: profile?.created_at || data.user.created_at,
     };
+    setCachedUserForToken(token, resolved);
+    return resolved;
   }
 
   const verified = verifyToken(token);
@@ -436,7 +475,10 @@ export function isAdminTokenValid(authHeader?: string): boolean {
 export function revokeBearerToken(authHeader?: string) {
   if (!authHeader || !authHeader.startsWith("Bearer ")) return;
   const token = authHeader.slice(7).trim();
-  if (token) revokedTokens.add(token);
+  if (token) {
+    revokedTokens.add(token);
+    tokenUserCache.delete(hashTokenKey(token));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -471,11 +513,35 @@ export async function getUserDashboardData(userId: string) {
   if (isSupabaseConfigured()) {
     const admin = getSupabaseAdmin()!;
     const [history, saved, bookmarks, conversations, prefs] = await Promise.all([
-      admin.from("search_history").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
-      admin.from("saved_searches").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
-      admin.from("bookmarks").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
-      admin.from("ai_conversations").select("*, ai_messages(*)").eq("user_id", userId).order("updated_at", { ascending: false }).limit(25),
-      admin.from("user_preferences").select("*").eq("user_id", userId).maybeSingle(),
+      admin
+        .from("search_history")
+        .select("id, user_id, query, category, language, provider, created_at")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false })
+        .limit(50),
+      admin
+        .from("saved_searches")
+        .select("id, user_id, label, query, category, created_at")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false })
+        .limit(50),
+      admin
+        .from("bookmarks")
+        .select("id, user_id, title, url, snippet, category, source_name, created_at")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false })
+        .limit(50),
+      admin
+        .from("ai_conversations")
+        .select("id, user_id, title, mode, language, created_at, updated_at, ai_messages(id, role, content, citations, model_name, created_at)")
+        .eq("user_id", userId)
+        .order("updated_at", { ascending: false })
+        .limit(25),
+      admin
+        .from("user_preferences")
+        .select("theme, language, safe_search, results_per_page, default_ai_mode")
+        .eq("user_id", userId)
+        .maybeSingle(),
     ]);
 
     return {
@@ -506,23 +572,28 @@ export async function getUserDashboardData(userId: string) {
         sourceName: r.source_name ?? "",
         createdAt: r.created_at,
       })),
-      conversations: (conversations.data ?? []).map((c) => ({
-        id: c.id,
-        userId: c.user_id,
-        title: c.title,
-        mode: c.mode,
-        language: c.language,
-        createdAt: c.created_at,
-        updatedAt: c.updated_at,
-        messages: (Array.isArray(c.ai_messages) ? c.ai_messages : []).map((m: Record<string, unknown>) => ({
-          id: String(m.id ?? ""),
-          role: m.role === "assistant" ? "assistant" : "user",
-          content: String(m.content ?? ""),
-          citations: Array.isArray(m.citations) ? m.citations : [],
-          modelName: m.model_name ? String(m.model_name) : undefined,
-          createdAt: String(m.created_at ?? ""),
-        })),
-      })),
+      conversations: (conversations.data ?? []).map((c) => {
+        const rawMsgs = Array.isArray(c.ai_messages) ? [...(c.ai_messages as Array<Record<string, unknown>>)] : [];
+        rawMsgs.sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")));
+        const boundedMsgs = rawMsgs.length > 60 ? rawMsgs.slice(-60) : rawMsgs;
+        return {
+          id: c.id,
+          userId: c.user_id,
+          title: c.title,
+          mode: c.mode,
+          language: c.language,
+          createdAt: c.created_at,
+          updatedAt: c.updated_at,
+          messages: boundedMsgs.map((m) => ({
+            id: String(m.id ?? ""),
+            role: m.role === "assistant" ? "assistant" : "user",
+            content: String(m.content ?? ""),
+            citations: Array.isArray(m.citations) ? m.citations : [],
+            modelName: m.model_name ? String(m.model_name) : undefined,
+            createdAt: String(m.created_at ?? ""),
+          })),
+        };
+      }),
       preferences: {
         theme: (prefs.data?.theme === "light" ? "light" : "dark") as "dark" | "light",
         language: prefs.data?.language ?? "en",
@@ -554,7 +625,7 @@ export async function addSavedSearch(userId: string, item: { label: string; quer
     const { data, error } = await admin
       .from("saved_searches")
       .insert({ user_id: userId, label: item.label, query: item.query, category: item.category })
-      .select("*")
+      .select("id, user_id, label, query, category, created_at")
       .single();
     if (error) throw new Error(error.message);
     return { id: data.id, userId: data.user_id, label: data.label, query: data.query, category: data.category, createdAt: data.created_at };
@@ -601,7 +672,7 @@ export async function addBookmark(
         },
         { onConflict: "user_id,url" }
       )
-      .select("*")
+      .select("id, user_id, title, url, snippet, category, source_name, created_at")
       .single();
     if (error) throw new Error(error.message);
     return {
@@ -745,6 +816,7 @@ export async function updateUserPreferences(userId: string, prefs: Partial<UserP
     });
     if (displayName) {
       await admin.from("profiles").update({ display_name: displayName.slice(0, 120) }).eq("id", userId);
+      invalidateCachedUsersById(userId);
     }
     return;
   }
@@ -780,7 +852,7 @@ export async function addFeedback(item: {
         rating: item.rating,
         comment: (item.comment ?? "").slice(0, 1000),
       })
-      .select("*")
+      .select("id, user_id, query, category, rating, comment, status, created_at")
       .single();
     if (error) throw new Error(error.message);
     return data;
@@ -811,7 +883,7 @@ export async function getAdminOverview() {
     const [profilesRes, usersRes, feedbackRes] = await Promise.all([
       admin.from("profiles").select("id", { count: "exact", head: true }),
       admin.from("profiles").select("id, email, display_name, role, preferred_language, created_at").order("created_at", { ascending: false }).limit(50),
-      admin.from("search_feedback").select("*").order("created_at", { ascending: false }).limit(50),
+      admin.from("search_feedback").select("id, user_id, query, category, rating, comment, status, created_at").order("created_at", { ascending: false }).limit(50),
     ]);
     if (profilesRes.error || feedbackRes.error) {
       supabaseSchemaReady = false;

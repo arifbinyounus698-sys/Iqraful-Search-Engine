@@ -113,10 +113,12 @@ const runtimeState: Record<AiProviderId, ProviderRuntime> = {
   },
 };
 
-// Dynamic model list caches (10-minute TTL so we never rely on stale IDs)
-const MODEL_CACHE_TTL_MS = 10 * 60_000;
+// Dynamic model list caches (30-minute TTL with in-flight deduplication)
+const MODEL_CACHE_TTL_MS = 30 * 60_000;
 let groqModelsCache: { expiresAt: number; models: string[] } | null = null;
+let groqModelsInFlight: Promise<string[]> | null = null;
 let openRouterFreeCache: { expiresAt: number; models: string[] } | null = null;
+let openRouterModelsInFlight: Promise<string[]> | null = null;
 
 // Preferred Groq production text model ranking (verified against live /models endpoint)
 const GROQ_PREFERRED_MODELS = [
@@ -497,45 +499,54 @@ async function retrieveWebEvidence(query: string, language: string, maxMs = 3500
 // ---------------------------------------------------------------------------
 // Dynamic Model Resolution for Groq & OpenRouter
 // ---------------------------------------------------------------------------
+function pickGroqModel(models: string[], override?: string): string {
+  if (override && models.includes(override)) return override;
+  for (const preferred of GROQ_PREFERRED_MODELS) {
+    if (models.includes(preferred)) return preferred;
+  }
+  const qwenMatch = models.find((id) => /qwen/i.test(id));
+  if (qwenMatch) return qwenMatch;
+  const llamaMatch = models.find((id) => /llama/i.test(id));
+  if (llamaMatch) return llamaMatch;
+  return models[0] || override || GROQ_PREFERRED_MODELS[0];
+}
+
 async function resolveGroqModel(apiKey: string): Promise<string> {
   const override = process.env.GROQ_MODEL?.trim();
-  if (groqModelsCache && groqModelsCache.expiresAt > Date.now()) {
-    if (override && groqModelsCache.models.includes(override)) return override;
-    for (const preferred of GROQ_PREFERRED_MODELS) {
-      if (groqModelsCache.models.includes(preferred)) return preferred;
-    }
-    if (groqModelsCache.models.length > 0) return groqModelsCache.models[0];
+  if (groqModelsCache && groqModelsCache.expiresAt > Date.now() && groqModelsCache.models.length > 0) {
+    return pickGroqModel(groqModelsCache.models, override);
   }
 
   try {
-    const { data } = await fetchJsonWithAbort<{
-      data?: Array<{ id?: string; active?: boolean }>;
-    }>(
-      "https://api.groq.com/openai/v1/models",
-      {
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          Accept: "application/json",
-        },
-      },
-      3500
-    );
-    const excludePattern = /whisper|guard|orpheus|tts|embed|playai|distil/i;
-    const chatModels = (data.data ?? [])
-      .filter((m) => m.id && m.active !== false && !excludePattern.test(m.id))
-      .map((m) => m.id!);
-
+    if (!groqModelsInFlight) {
+      groqModelsInFlight = (async () => {
+        const { data } = await fetchJsonWithAbort<{
+          data?: Array<{ id?: string; active?: boolean }>;
+        }>(
+          "https://api.groq.com/openai/v1/models",
+          {
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              Accept: "application/json",
+            },
+          },
+          3500
+        );
+        const excludePattern = /whisper|guard|orpheus|tts|embed|playai|distil/i;
+        const chatModels = (data.data ?? [])
+          .filter((m) => m.id && m.active !== false && !excludePattern.test(m.id))
+          .map((m) => m.id!);
+        if (chatModels.length > 0) {
+          groqModelsCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: chatModels };
+        }
+        return chatModels;
+      })().finally(() => {
+        groqModelsInFlight = null;
+      });
+    }
+    const chatModels = await groqModelsInFlight;
     if (chatModels.length > 0) {
-      groqModelsCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: chatModels };
-      if (override && chatModels.includes(override)) return override;
-      for (const preferred of GROQ_PREFERRED_MODELS) {
-        if (chatModels.includes(preferred)) return preferred;
-      }
-      const qwenMatch = chatModels.find((id) => /qwen/i.test(id));
-      if (qwenMatch) return qwenMatch;
-      const llamaMatch = chatModels.find((id) => /llama/i.test(id));
-      if (llamaMatch) return llamaMatch;
-      return chatModels[0];
+      return pickGroqModel(chatModels, override);
     }
   } catch (err) {
     const classified = classifyAiError(err);
@@ -565,37 +576,49 @@ async function resolveOpenRouterFreeModels(): Promise<string[]> {
   }
 
   try {
-    const { data } = await fetchJsonWithAbort<{
-      data?: Array<{ id?: string; pricing?: { prompt?: string | number; completion?: string | number } }>;
-    }>(
-      "https://openrouter.ai/api/v1/models",
-      { headers: { Accept: "application/json" } },
-      3500
-    );
-    const excludePattern = /lyria|image|audio|whisper|embed|tts|rerank|toolcall/i;
-    const freeIds = (data.data ?? [])
-      .filter((m) => {
-        if (!m.id || excludePattern.test(m.id)) return false;
-        if (m.id === "openrouter/free") return true;
-        if (m.id.endsWith(":free")) return true;
-        const p = Number(m.pricing?.prompt ?? 1);
-        const c = Number(m.pricing?.completion ?? 1);
-        return p === 0 && c === 0;
-      })
-      .map((m) => m.id!);
+    if (!openRouterModelsInFlight) {
+      openRouterModelsInFlight = (async () => {
+        const { data } = await fetchJsonWithAbort<{
+          data?: Array<{ id?: string; pricing?: { prompt?: string | number; completion?: string | number } }>;
+        }>(
+          "https://openrouter.ai/api/v1/models",
+          { headers: { Accept: "application/json" } },
+          3500
+        );
+        const excludePattern = /lyria|image|audio|whisper|embed|tts|rerank|toolcall/i;
+        const freeIds = (data.data ?? [])
+          .filter((m) => {
+            if (!m.id || excludePattern.test(m.id)) return false;
+            if (m.id === "openrouter/free") return true;
+            if (m.id.endsWith(":free")) return true;
+            const p = Number(m.pricing?.prompt ?? 1);
+            const c = Number(m.pricing?.completion ?? 1);
+            return p === 0 && c === 0;
+          })
+          .map((m) => m.id!);
 
-    if (freeIds.length > 0) {
-      const ordered: string[] = [];
-      for (const p of OPENROUTER_PREFERRED_FREE) {
-        if (freeIds.includes(p)) ordered.push(p);
-      }
-      for (const id of freeIds) {
-        if (!ordered.includes(id)) ordered.push(id);
-      }
-      openRouterFreeCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: ordered.slice(0, 8) };
+        if (freeIds.length > 0) {
+          const ordered: string[] = [];
+          for (const p of OPENROUTER_PREFERRED_FREE) {
+            if (freeIds.includes(p)) ordered.push(p);
+          }
+          for (const id of freeIds) {
+            if (!ordered.includes(id)) ordered.push(id);
+          }
+          const top = ordered.slice(0, 8);
+          openRouterFreeCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: top };
+          return top;
+        }
+        return [];
+      })().finally(() => {
+        openRouterModelsInFlight = null;
+      });
+    }
+    const discovered = await openRouterModelsInFlight;
+    if (discovered.length > 0) {
       return override
-        ? [override, ...openRouterFreeCache.models.filter((m) => m !== override)]
-        : openRouterFreeCache.models;
+        ? [override, ...discovered.filter((m) => m !== override)]
+        : discovered;
     }
   } catch {
     // Use verified auto-router fallback

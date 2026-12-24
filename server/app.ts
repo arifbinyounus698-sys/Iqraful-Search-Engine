@@ -107,8 +107,10 @@ export function createApp() {
   }
 
   async function maybeLogSearch(req: Request, query: string, category: string, language: string, provider?: string) {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) return;
     try {
-      const user = await resolveUserFromToken(req.headers.authorization);
+      const user = await resolveUserFromToken(authHeader);
       if (user && user.id !== "admin-console") {
         await addSearchHistory(user.id, { query, category, language, provider });
       }
@@ -218,6 +220,9 @@ export function createApp() {
     try {
       const data = await getTrendingTopics();
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/trending", provider: "Wikipedia+GDELT", durationMs: Date.now() - start, ok: true });
+      res.removeHeader("Pragma");
+      res.setHeader("Vary", "Accept-Encoding");
+      res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=900");
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/trending", provider: "Wikipedia+GDELT", durationMs: Date.now() - start, ok: false, error: (err as Error).message });
@@ -233,6 +238,9 @@ export function createApp() {
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     if (q.trim().length < 2) return res.json({ suggestions: [] });
     const suggestions = await searchSuggestions(q, lang);
+    res.removeHeader("Pragma");
+    res.setHeader("Vary", "Accept-Encoding");
+    res.setHeader("Cache-Control", "public, s-maxage=120, stale-while-revalidate=300");
     res.json({ suggestions });
   });
 
@@ -252,7 +260,7 @@ export function createApp() {
     try {
       const data = await searchWeb({ query: q, language: lang, page, domainFilter, dateFilter });
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/web", provider: data.providers.join(", ") || "OpenWeb", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "web", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "web", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/web", provider: "Web", durationMs: Date.now() - start, ok: false, error: (err as Error).message });
@@ -272,7 +280,7 @@ export function createApp() {
     try {
       const data = await searchImages(q, page, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/images", provider: data.providers.join(", ") || "Wikimedia", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "images", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "images", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/images", provider: "Images", durationMs: Date.now() - start, ok: false, error: (err as Error).message });
@@ -292,7 +300,7 @@ export function createApp() {
     try {
       const data = await searchVideos(q, page, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/videos", provider: data.providers.join(", ") || "Internet Archive", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "videos", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "videos", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/videos", provider: "Videos", durationMs: Date.now() - start, ok: false, error: (err as Error).message });
@@ -312,7 +320,7 @@ export function createApp() {
     try {
       const data = await searchNews({ query: q, topic, country, language: lang });
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/news", provider: data.providers.join(", ") || "GDELT", durationMs: Date.now() - start, ok: true });
-      if (q) await maybeLogSearch(req, q, "news", lang, data.providers[0]);
+      if (q) void maybeLogSearch(req, q, "news", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/news", provider: "News", durationMs: Date.now() - start, ok: false, error: (err as Error).message });
@@ -332,7 +340,7 @@ export function createApp() {
     try {
       const data = await searchAcademic(q, page, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/academic", provider: data.providers.join(", ") || "OpenAlex", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "academic", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "academic", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/academic", provider: "Academic", durationMs: Date.now() - start, ok: false, error: (err as Error).message });
@@ -352,7 +360,7 @@ export function createApp() {
     try {
       const data = await searchBooksAndPdf(q, "books", page, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/books", provider: data.providers.join(", ") || "Open Library", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "books", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "books", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/books", provider: "Books", durationMs: Date.now() - start, ok: false, error: (err as Error).message });
@@ -369,7 +377,7 @@ export function createApp() {
     try {
       const data = await searchBooksAndPdf(q, "pdf", page, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/pdf", provider: data.providers.join(", ") || "arXiv", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "pdf", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "pdf", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/pdf", provider: "PDF", durationMs: Date.now() - start, ok: false, error: (err as Error).message });
@@ -388,7 +396,7 @@ export function createApp() {
     try {
       const data = await searchMaps(q, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/maps", provider: "Nominatim", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "maps", lang, "OpenStreetMap Nominatim");
+      void maybeLogSearch(req, q, "maps", lang, "OpenStreetMap Nominatim");
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/maps", provider: "Nominatim", durationMs: Date.now() - start, ok: false, error: (err as Error).message });
@@ -407,7 +415,7 @@ export function createApp() {
     try {
       const data = await searchShopping(q, lang);
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/shopping", provider: data.providers.join(", ") || "Shopping", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "shopping", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "shopping", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/search/shopping", provider: "Shopping", durationMs: Date.now() - start, ok: false, error: (err as Error).message });
@@ -461,24 +469,26 @@ export function createApp() {
       });
 
       let savedConversationId = parsed.data.conversationId;
-      const user = await resolveUserFromToken(req.headers.authorization);
-      if (user && user.id !== "admin-console") {
-        await addSearchHistory(user.id, {
-          query: parsed.data.query.slice(0, 300),
-          category: "ai",
-          language: parsed.data.language,
-          provider: `${result.providerLabel}:${result.model}`,
-        });
-        savedConversationId = await saveAiConversation(user.id, {
-          conversationId: parsed.data.conversationId,
-          title: parsed.data.query.slice(0, 120),
-          mode: parsed.data.mode,
-          language: parsed.data.language,
-          userMessage: parsed.data.query,
-          assistantMessage: result.answer,
-          citations: result.citations,
-          modelName: result.model,
-        });
+      if (req.headers.authorization?.startsWith("Bearer ")) {
+        const user = await resolveUserFromToken(req.headers.authorization);
+        if (user && user.id !== "admin-console") {
+          void addSearchHistory(user.id, {
+            query: parsed.data.query.slice(0, 300),
+            category: "ai",
+            language: parsed.data.language,
+            provider: `${result.providerLabel}:${result.model}`,
+          }).catch(() => {});
+          savedConversationId = await saveAiConversation(user.id, {
+            conversationId: parsed.data.conversationId,
+            title: parsed.data.query.slice(0, 120),
+            mode: parsed.data.mode,
+            language: parsed.data.language,
+            userMessage: parsed.data.query,
+            assistantMessage: result.answer,
+            citations: result.citations,
+            modelName: result.model,
+          });
+        }
       }
 
       res.json({ ...result, conversationId: savedConversationId });

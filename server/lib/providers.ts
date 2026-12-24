@@ -17,13 +17,12 @@ const DEFAULT_UA = "IqrafulGlobalSearch/1.0 (+https://iqraful.search; Arif Bin Y
 let gdeltCooldownUntil = 0;
 
 const newsCache = new Map<string, { expiresAt: number; data: { query: string; topic: string; providers: string[]; results: NewsResult[] } }>();
-let trendingCache: {
-  expiresAt: number;
-  data: {
-    trends: Array<{ title: string; subtitle: string; category: "web" | "news"; url?: string }>;
-    latestNews: NewsResult[];
-  };
-} | null = null;
+type TrendingPayload = {
+  trends: Array<{ title: string; subtitle: string; category: "web" | "news"; url?: string }>;
+  latestNews: NewsResult[];
+};
+let trendingCache: { expiresAt: number; data: TrendingPayload } | null = null;
+let trendingInFlight: Promise<TrendingPayload> | null = null;
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -1382,58 +1381,76 @@ export async function searchShopping(query: string, language = "en", includeAi =
 // ---------------------------------------------------------------------------
 // Live Trending Topics (Wikipedia Featured / Most Read + GDELT World News)
 // ---------------------------------------------------------------------------
-export async function getTrendingTopics() {
-  if (trendingCache && trendingCache.expiresAt > Date.now()) {
+async function refreshTrendingTopics(): Promise<TrendingPayload> {
+  if (trendingInFlight) return trendingInFlight;
+
+  trendingInFlight = (async () => {
+    const trends: Array<{ title: string; subtitle: string; category: "web" | "news"; url?: string }> = [];
+    const newsPreview: NewsResult[] = [];
+
+    const today = new Date();
+    const yesterday = new Date(today.getTime() - 86400000);
+    const yyyy = yesterday.getUTCFullYear();
+    const mm = String(yesterday.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(yesterday.getUTCDate()).padStart(2, "0");
+
+    await Promise.all([
+      fetchJsonWithTimeout<{
+        mostread?: {
+          articles?: Array<{
+            title?: string;
+            normalizedtitle?: string;
+            description?: string;
+            content_urls?: { desktop?: { page?: string } };
+          }>;
+        };
+      }>(`https://en.wikipedia.org/api/rest_v1/feed/featured/${yyyy}/${mm}/${dd}`, {}, 4000)
+        .then((data) => {
+          const list = data.mostread?.articles ?? [];
+          for (const a of list.slice(0, 12)) {
+            const title = a.normalizedtitle || a.title?.replace(/_/g, " ") || "";
+            if (!title || title.startsWith("Main Page") || title.startsWith("Special:")) continue;
+            const url = a.content_urls?.desktop?.page;
+            trends.push({
+              title,
+              subtitle: a.description || "Most read on Wikipedia",
+              category: "web",
+              url: url && isSafeHttpUrl(url) ? url : undefined,
+            });
+            if (trends.length >= 8) break;
+          }
+        })
+        .catch(() => {}),
+
+      searchNews({ topic: "technology" })
+        .then((n) => {
+          newsPreview.push(...n.results.slice(0, 6));
+        })
+        .catch(() => {}),
+    ]);
+
+    const payload: TrendingPayload = { trends, latestNews: newsPreview };
+    if (trends.length > 0 || newsPreview.length > 0) {
+      trendingCache = { expiresAt: Date.now() + 5 * 60_000, data: payload };
+    }
+    return payload;
+  })();
+
+  try {
+    return await trendingInFlight;
+  } finally {
+    trendingInFlight = null;
+  }
+}
+
+export async function getTrendingTopics(): Promise<TrendingPayload> {
+  if (trendingCache) {
+    if (trendingCache.expiresAt > Date.now()) {
+      return trendingCache.data;
+    }
+    // Serve stale immediately while refreshing once in the background
+    void refreshTrendingTopics().catch(() => {});
     return trendingCache.data;
   }
-
-  const trends: Array<{ title: string; subtitle: string; category: "web" | "news"; url?: string }> = [];
-  const newsPreview: NewsResult[] = [];
-
-  const today = new Date();
-  const yesterday = new Date(today.getTime() - 86400000);
-  const yyyy = yesterday.getUTCFullYear();
-  const mm = String(yesterday.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(yesterday.getUTCDate()).padStart(2, "0");
-
-  await Promise.all([
-    fetchJsonWithTimeout<{
-      mostread?: {
-        articles?: Array<{
-          title?: string;
-          normalizedtitle?: string;
-          description?: string;
-          content_urls?: { desktop?: { page?: string } };
-        }>;
-      };
-    }>(`https://en.wikipedia.org/api/rest_v1/feed/featured/${yyyy}/${mm}/${dd}`, {}, 5000)
-      .then((data) => {
-        const list = data.mostread?.articles ?? [];
-        for (const a of list.slice(0, 12)) {
-          const title = a.normalizedtitle || a.title?.replace(/_/g, " ") || "";
-          if (!title || title.startsWith("Main Page") || title.startsWith("Special:")) continue;
-          const url = a.content_urls?.desktop?.page;
-          trends.push({
-            title,
-            subtitle: a.description || "Most read on Wikipedia",
-            category: "web",
-            url: url && isSafeHttpUrl(url) ? url : undefined,
-          });
-          if (trends.length >= 8) break;
-        }
-      })
-      .catch(() => {}),
-
-    searchNews({ topic: "technology" })
-      .then((n) => {
-        newsPreview.push(...n.results.slice(0, 6));
-      })
-      .catch(() => {}),
-  ]);
-
-  const payload = { trends, latestNews: newsPreview };
-  if (trends.length > 0 || newsPreview.length > 0) {
-    trendingCache = { expiresAt: Date.now() + 5 * 60_000, data: payload };
-  }
-  return payload;
+  return refreshTrendingTopics();
 }

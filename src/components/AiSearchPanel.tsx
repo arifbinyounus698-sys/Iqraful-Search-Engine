@@ -258,7 +258,15 @@ export function AiSearchPanel({
             <h3 className="font-display text-base font-bold">Ask Iqraful AI Anything</h3>
           </div>
           <div className="p-8 text-center flex flex-col items-center gap-3">
-            <div className="iq-assistant-avatar-art h-20 w-20 rounded-full ring-2 ring-cyan-300 shadow-lg" />
+            <img
+              src="/assets/aistudio/iqraful-avatar.webp"
+              alt="Iqraful AI Assistant"
+              width={80}
+              height={80}
+              loading="lazy"
+              decoding="async"
+              className="h-20 w-20 rounded-full object-cover ring-2 ring-cyan-300 shadow-lg"
+            />
             <p className="text-sm text-slate-600 dark:text-slate-300 max-w-xl">
               Enter a question above to generate a live grounded answer with verifiable citations, or choose a research mode such as Deep Research, Fact Check, or Compare.
             </p>

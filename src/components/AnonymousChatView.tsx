@@ -703,10 +703,10 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
     };
   }, [chatFetch, ensureSession, showBanner, teardownAllChannels]);
 
-  // Heartbeat every 20s to keep session alive, refresh live counts & recover dropped events
+  // Heartbeat every 20s to keep session alive, refresh live counts & recover dropped events (paused while tab is hidden)
   useEffect(() => {
-    const timer = setInterval(async () => {
-      if (!sessionTokenRef.current) return;
+    const runHeartbeat = async () => {
+      if (!sessionTokenRef.current || document.hidden) return;
       try {
         const res = await chatFetch<SessionPayload>("/api/chat/heartbeat", {
           method: "POST",
@@ -735,16 +735,29 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
       } catch {
         setConnState("reconnecting");
       }
+    };
+
+    const timer = setInterval(() => {
+      void runHeartbeat();
     }, 20_000);
-    return () => clearInterval(timer);
+    const onVisibilityChange = () => {
+      if (!document.hidden && (phase === "waiting" || phase === "matched")) {
+        void runHeartbeat();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [appendMessageUnique, applyMatchedState, chatFetch, phase, teardownRoomChannel]);
 
-  // Waiting safety poll (every 4s) so a missed background broadcast never strands a user
+  // Waiting safety poll (every 4s) so a missed background broadcast never strands a user (paused while tab is hidden)
   useEffect(() => {
     if (phase !== "waiting") return;
     const secTimer = setInterval(() => setWaitSeconds((s) => s + 1), 1000);
     const pollTimer = setInterval(async () => {
-      if (!sessionTokenRef.current) return;
+      if (!sessionTokenRef.current || document.hidden) return;
       try {
         const res = await chatFetch<SessionPayload>("/api/chat/sync");
         if (res.stats) setStats(res.stats);
@@ -770,7 +783,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
   useEffect(() => {
     if (phase !== "matched" || chatConfig?.realtimeEnabled) return;
     const pollTimer = setInterval(async () => {
-      if (!sessionTokenRef.current) return;
+      if (!sessionTokenRef.current || document.hidden) return;
       try {
         const res = await chatFetch<SessionPayload>("/api/chat/sync");
         if (res.stats) setStats(res.stats);
