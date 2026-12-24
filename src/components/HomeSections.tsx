@@ -163,7 +163,7 @@ export function HomeSections({
   ];
 
   return (
-    <div className="mx-auto max-w-[1380px] px-4 sm:px-6 lg:px-8 pb-10 pt-1">
+    <div className="iq-below-fold mx-auto max-w-[1380px] px-4 sm:px-6 lg:px-8 pb-10 pt-1">
       {/* SIGNATURE 3-COLUMN BENTO ROW (Matches Reference Image) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
         {/* CARD 1: Iqraful AI Assistant */}
@@ -220,7 +220,15 @@ export function HomeSections({
 
           <div className="p-4 flex-1 flex flex-col justify-between gap-3.5">
             <div className="flex items-center gap-3.5">
-              <div className="iq-assistant-avatar-art h-[78px] w-[78px] shrink-0 rounded-full ring-2 ring-cyan-300/70 shadow-lg bg-sky-100" />
+              <img
+                src="/assets/aistudio/iqraful-avatar.webp"
+                alt="Iqraful AI Assistant"
+                width={78}
+                height={78}
+                loading="lazy"
+                decoding="async"
+                className="h-[78px] w-[78px] shrink-0 rounded-full object-cover ring-2 ring-cyan-300/70 shadow-lg bg-sky-100"
+              />
               <div className="min-w-0">
                 <h3 className="font-display text-lg font-extrabold text-[#0c1d52] dark:text-white">
                   Hello!

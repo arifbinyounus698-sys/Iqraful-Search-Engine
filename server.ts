@@ -27,11 +27,24 @@ async function startServer() {
   } else {
     const distPath = path.resolve(process.cwd(), "dist");
     if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
+      app.use(
+        "/assets",
+        express.static(path.join(distPath, "assets"), {
+          maxAge: "1y",
+          immutable: true,
+        })
+      );
+      app.use(
+        express.static(distPath, {
+          index: false,
+          maxAge: "1h",
+        })
+      );
       app.get("*", (req, res) => {
         if (req.path.startsWith("/api/")) {
           return res.status(404).json({ error: "API route not found." });
         }
+        res.setHeader("Cache-Control", "no-cache, must-revalidate");
         res.sendFile(path.join(distPath, "index.html"));
       });
     }

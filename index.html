@@ -97,34 +97,88 @@
       }
     </script>
 
-    <link rel="preload" as="image" type="image/webp" href="/assets/aistudio/iqraful-avatar.webp" />
+    <!-- Apply saved theme synchronously before first paint to prevent light/dark flash -->
+    <script>try{if(localStorage.getItem("iqraful_theme_v2")==="dark")document.documentElement.classList.add("dark")}catch(e){}</script>
+
+    <!-- Preload decorative artwork ONLY on desktop so mobile slow connections prioritize critical HTML/CSS/JS -->
+    <link rel="preload" as="image" type="image/webp" media="(min-width: 1024px)" href="/assets/aistudio/iqraful-avatar.webp" />
     <link rel="preload" as="image" type="image/webp" media="(min-width: 1024px)" href="/assets/aistudio/iqraful-robot.webp" />
     <link rel="preload" as="image" type="image/webp" media="(min-width: 1024px)" href="/assets/aistudio/iqraful-earth.webp" />
 
+    <!-- Minimal inline critical CSS for instant mobile FCP/LCP matching the approved hero shell -->
+    <style>
+      .iqs-bg{min-height:100vh;margin:0;color:#0c1d52;background:radial-gradient(ellipse 68% 45% at 10% 8%,rgba(56,189,248,.55) 0%,transparent 65%),radial-gradient(ellipse 62% 48% at 92% 10%,rgba(14,165,233,.52) 0%,transparent 75%),linear-gradient(180deg,#dff0ff 0%,#eaf3ff 35%,#e7dcff 65%,#d2e2ff 100%);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+      .dark .iqs-bg{color:#f1f5f9;background:radial-gradient(ellipse 68% 45% at 10% 8%,rgba(14,165,233,.28) 0%,transparent 65%),radial-gradient(ellipse 62% 48% at 92% 10%,rgba(124,58,237,.32) 0%,transparent 72%),linear-gradient(180deg,#061030 0%,#09153d 42%,#060e2a 100%)}
+      .iqs-hdr{height:68px;max-width:1440px;margin:0 auto;padding:0 16px;display:flex;align-items:center}
+      .iqs-brand{display:flex;align-items:center;gap:6px;font-weight:800;font-size:24px;letter-spacing:-.02em}
+      .iqs-word{background:linear-gradient(180deg,#1d4ed8,#0a2cb8);-webkit-background-clip:text;background-clip:text;color:transparent}
+      .dark .iqs-word{background:linear-gradient(180deg,#fff,#bae6fd);-webkit-background-clip:text;background-clip:text;color:transparent}
+      .iqs-hero{max-width:780px;margin:0 auto;padding:16px 16px 24px;text-align:center;display:flex;flex-direction:column;align-items:center}
+      .iqs-lock{display:flex;align-items:center;justify-content:center;gap:8px;font-size:42px;font-weight:800;line-height:1;letter-spacing:-.02em}
+      .iqs-h1{margin:6px 0 0;font-size:clamp(1.9rem,3.6vw,2.75rem);font-weight:800;line-height:1.15;letter-spacing:-.02em}
+      .iqs-b{color:#0c35c9}.dark .iqs-b{color:#bae6fd}
+      .iqs-m{background:linear-gradient(95deg,#ec178a,#db2777 50%,#a21caf);-webkit-background-clip:text;background-clip:text;color:transparent}
+      .iqs-sub{margin:8px 0 0;font-size:12px;font-weight:700;color:#0c2675}.dark .iqs-sub{color:#f1f5f9}
+      .iqs-pill{margin-top:20px;width:100%;max-width:690px;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 6px 6px 20px;border-radius:9999px;background:rgba(255,255,255,.96);border:2px solid #fff;box-shadow:0 14px 36px -8px rgba(29,78,216,.28),0 0 0 4px rgba(147,197,253,.26)}
+      .dark .iqs-pill{background:rgba(13,22,56,.94);border-color:rgba(56,189,248,.38);box-shadow:0 14px 36px -8px rgba(2,6,23,.7)}
+      .iqs-ph{font-size:14px;color:#64748b;font-weight:500;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .dark .iqs-ph{color:#94a3b8}
+      .iqs-btn{height:40px;padding:0 16px;border-radius:9999px;background:linear-gradient(95deg,#8b1cf6,#4c3df5 46%,#06c2f7);color:#fff;font-size:12px;font-weight:700;display:inline-flex;align-items:center;white-space:nowrap;flex-shrink:0}
+      .iqs-seo{max-width:690px;margin:28px auto 0;padding:0 16px;font-size:13px;line-height:1.55;opacity:.82;text-align:center}
+      .iqs-seo a{color:inherit;text-decoration:underline}
+      @media(min-width:640px){.iqs-hdr{padding:0 24px}.iqs-hero{padding:24px 24px}.iqs-lock{font-size:62px;gap:12px}.iqs-sub{font-size:15px}.iqs-btn{height:44px;padding:0 24px;font-size:14px}}
+    </style>
+
+    <!-- Lean core Latin fonts loaded non-blockingly; Bengali/Arabic/Devanagari/Mono load dynamically when needed -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       rel="preload"
       as="style"
-      href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Noto+Sans+Bengali:wght@400;600;700&family=Noto+Sans+Arabic:wght@400;600;700&family=Noto+Sans+Devanagari:wght@400;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Outfit:wght@700;800&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap"
       onload="this.onload=null;this.rel='stylesheet'"
     />
     <noscript>
       <link
-        href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Noto+Sans+Bengali:wght@400;600;700&family=Noto+Sans+Arabic:wght@400;600;700&family=Noto+Sans+Devanagari:wght@400;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+        href="https://fonts.googleapis.com/css2?family=Outfit:wght@700;800&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap"
         rel="stylesheet"
       />
     </noscript>
   </head>
   <body class="bg-[#e8f0ff] text-[#0c1d52] dark:bg-[#050b24] dark:text-slate-100 antialiased">
     <div id="root">
-      <div style="max-width:840px;margin:0 auto;padding:48px 20px;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;">
-        <h1>Iqraful — Global AI Search Engine</h1>
-        <p><strong>Search Beyond Boundaries.</strong> Iqraful AI Search brings together real web search, grounded AI synthesis, images, videos, global news, academic research papers, books, PDFs, interactive maps, and shopping in one unified experience.</p>
-        <p>Developed by Arif Bin Younus, Iqraful helps students, researchers, and everyday users discover verifiable information across English, Bengali, Arabic, Hindi, and Urdu.</p>
-        <nav aria-label="Public pages">
-          <a href="/">Iqraful Home</a> · <a href="/tools">AI &amp; Search Tools</a>
-        </nav>
+      <div class="iqs-bg">
+        <header class="iqs-hdr">
+          <div class="iqs-brand">
+            <svg viewBox="0 0 120 88" width="52" height="40" fill="none" aria-hidden="true">
+              <path d="M22 14H37L34 73H19L22 14Z" fill="#2563EB" />
+              <path d="M55 12H72L101 73H83L77.2 59.5H52.5L47 73H30L55 12ZM64.2 31L57.2 47.5H72L64.2 31Z" fill="#7C3AED" />
+              <path d="M108 33C116 42 96 63 59 69C24 75 5 64 13 51" stroke="#EC4899" stroke-width="6" stroke-linecap="round" />
+            </svg>
+            <span class="iqs-word">Iqraful</span>
+          </div>
+        </header>
+        <main class="iqs-hero">
+          <div class="iqs-lock">
+            <svg viewBox="0 0 120 88" width="82" height="62" fill="none" aria-hidden="true">
+              <path d="M14 55C22 39 58 26 98 32" stroke="#EC4899" stroke-width="5" stroke-linecap="round" opacity=".72" />
+              <path d="M22 14H37L34 73H19L22 14Z" fill="#2563EB" />
+              <path d="M55 12H72L101 73H83L77.2 59.5H52.5L47 73H30L55 12ZM64.2 31L57.2 47.5H72L64.2 31Z" fill="#7C3AED" />
+              <path d="M108 33C116 42 96 63 59 69C24 75 5 64 13 51C16 46 21 43 27 40" stroke="#EC4899" stroke-width="6.2" stroke-linecap="round" />
+            </svg>
+            <span class="iqs-word">Iqraful</span>
+          </div>
+          <h1 class="iqs-h1"><span class="iqs-b">Search Beyond</span> <span class="iqs-m">Boundaries.</span></h1>
+          <p class="iqs-sub">Explore the World with the Power of AI.</p>
+          <div class="iqs-pill" aria-hidden="true">
+            <span class="iqs-ph">Search anything... (Ask anything!)</span>
+            <span class="iqs-btn">AI Search</span>
+          </div>
+        </main>
+        <div class="iqs-seo">
+          <p><strong>Iqraful — Global AI Search Engine.</strong> Search beyond boundaries across live web, grounded AI synthesis, images, videos, global news, academic research papers, books, PDFs, interactive maps, and shopping. Developed by Arif Bin Younus for English, Bengali, Arabic, Hindi, and Urdu.</p>
+          <nav aria-label="Public pages"><a href="/">Iqraful Home</a> · <a href="/tools">AI &amp; Search Tools</a></nav>
+        </div>
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>

@@ -6,7 +6,8 @@ import { HeroSection } from "./components/HeroSection";
 import { HomeSections } from "./components/HomeSections";
 import { apiFetch, setAuthToken } from "./lib/api";
 import { BRAND_META } from "./lib/brand";
-import { getDirection, TRANSLATIONS } from "./lib/i18n";
+import { ensureLanguageFont, ensureMonoFont } from "./lib/fontLoader";
+import { EN_TRANSLATIONS, getDirection, loadTranslationPack, type TranslationPack } from "./lib/i18n";
 import { applyViewSeo, parseInitialRoute, syncBrowserUrl } from "./lib/seo";
 import type {
   AiMode,
@@ -82,6 +83,7 @@ export default function App() {
   const [category, setCategory] = useState<SearchCategory>(initialRoute.category);
   const [aiMode, setAiMode] = useState<AiMode>("overview");
   const [language, setLanguage] = useState<SupportedLanguage>("en");
+  const [t, setT] = useState<TranslationPack>(EN_TRANSLATIONS);
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     try {
       const saved = window.localStorage.getItem("iqraful_theme_v2");
@@ -112,7 +114,7 @@ export default function App() {
   const [visualTrigger, setVisualTrigger] = useState<{ tab: "upload" | "camera"; nonce: number } | null>(null);
   const [voiceNonce, setVoiceNonce] = useState(0);
 
-  const t = TRANSLATIONS[language];
+
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -136,10 +138,19 @@ export default function App() {
     const root = document.documentElement;
     root.setAttribute("lang", language);
     root.setAttribute("dir", getDirection(language));
+    ensureLanguageFont(language);
+    let active = true;
+    loadTranslationPack(language).then((pack) => {
+      if (active) setT(pack);
+    });
+    return () => {
+      active = false;
+    };
   }, [language]);
 
   useEffect(() => {
     applyViewSeo(view, view === "results" ? submittedQuery : undefined);
+    if (view !== "home") ensureMonoFont();
   }, [view, submittedQuery]);
 
   useEffect(() => {
@@ -199,14 +210,14 @@ export default function App() {
     };
 
     if (typeof win.requestIdleCallback === "function") {
-      const idleId = win.requestIdleCallback(loadBackgroundData, { timeout: 600 });
+      const idleId = win.requestIdleCallback(loadBackgroundData, { timeout: 1200 });
       return () => {
         cancelled = true;
         win.cancelIdleCallback?.(idleId);
       };
     }
 
-    const timer = window.setTimeout(loadBackgroundData, 120);
+    const timer = window.setTimeout(loadBackgroundData, 350);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);

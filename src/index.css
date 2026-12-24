@@ -187,6 +187,33 @@
 .iq-footer-navy {
   background: linear-gradient(90deg, #061347 0%, #0c1f6e 50%, #07154f 100%);
   border-top: 1px solid rgba(56, 189, 248, 0.45);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 110px;
+}
+
+@media (max-width: 767px) {
+  .iq-aurora-wave-left,
+  .iq-aurora-wave-right {
+    filter: none;
+  }
+  .iq-card {
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+  .dark .iq-card {
+    background: rgba(13, 22, 56, 0.90);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+  .iq-nav-pill {
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+  .iq-below-fold {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 920px;
+  }
 }
 
 /* Search bar glowing white pill */
@@ -253,12 +280,7 @@
   mask-image: radial-gradient(ellipse 86% 86% at 54% 48%, #000 56%, transparent 100%);
 }
 
-.iq-assistant-avatar-art {
-  background-image: url("/assets/aistudio/iqraful-avatar.webp");
-  background-size: cover;
-  background-position: center;
-  background-repeat: no-repeat;
-}
+
 
 ::-webkit-scrollbar {
   width: 8px;
