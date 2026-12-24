@@ -1,4 +1,12 @@
 import {
+  classifyAiError,
+  getRecentAiDiagnostics,
+  logAiDiagnostic,
+  parseRetryAfterMs,
+  type AiErrorClassification,
+  type ClassifiedAiError,
+} from "./aiDiagnostics.ts";
+import {
   GEMINI_MODEL,
   buildSystemInstruction,
   isGeminiConfigured,
@@ -19,11 +27,15 @@ export type ProviderHealthState =
   | "rate_limited"
   | "quota_exhausted"
   | "auth_error"
+  | "model_unavailable"
+  | "network_error"
+  | "timeout"
   | "unavailable";
 
 interface ProviderRuntime {
   configured: () => boolean;
   state: ProviderHealthState;
+  lastClassification: AiErrorClassification | null;
   consecutiveFailures: number;
   cooldownUntil: number;
   lastCheckedAt: string | null;
@@ -59,6 +71,7 @@ const runtimeState: Record<AiProviderId, ProviderRuntime> = {
   gemini: {
     configured: () => isGeminiConfigured(),
     state: "unknown",
+    lastClassification: null,
     consecutiveFailures: 0,
     cooldownUntil: 0,
     lastCheckedAt: null,
@@ -70,6 +83,7 @@ const runtimeState: Record<AiProviderId, ProviderRuntime> = {
   groq: {
     configured: () => Boolean(process.env.GROQ_API_KEY?.trim()),
     state: "unknown",
+    lastClassification: null,
     consecutiveFailures: 0,
     cooldownUntil: 0,
     lastCheckedAt: null,
@@ -81,6 +95,7 @@ const runtimeState: Record<AiProviderId, ProviderRuntime> = {
   openrouter: {
     configured: () => Boolean(process.env.OPENROUTER_API_KEY?.trim()),
     state: "unknown",
+    lastClassification: null,
     consecutiveFailures: 0,
     cooldownUntil: 0,
     lastCheckedAt: null,
@@ -150,6 +165,7 @@ function markSuccess(id: AiProviderId, model: string, latencyMs: number) {
   const st = runtimeState[id];
   const nowIso = new Date().toISOString();
   st.state = "healthy";
+  st.lastClassification = "ok";
   st.consecutiveFailures = 0;
   st.cooldownUntil = 0;
   st.lastCheckedAt = nowIso;
@@ -159,119 +175,44 @@ function markSuccess(id: AiProviderId, model: string, latencyMs: number) {
   st.activeModel = model;
 }
 
-interface ClassifiedError {
-  httpStatus: number;
-  category: "rate_limit" | "quota" | "auth" | "bad_request" | "timeout" | "server" | "unknown";
-  retryAfterMs?: number;
-  retryableSameProvider: boolean;
-  failover: boolean;
-  summary: string;
-}
+function markFailure(id: AiProviderId, classified: ClassifiedAiError, countFailure = true) {
+  // NEVER increment failures, overwrite real state, or extend cooldown on a local cooldown skip!
+  if (classified.isCooldownSkip) {
+    return;
+  }
 
-function parseRetryAfterMs(headerVal: string | null | undefined): number | undefined {
-  if (!headerVal) return undefined;
-  const numeric = Number(headerVal.trim());
-  if (Number.isFinite(numeric) && numeric > 0) {
-    return Math.min(numeric * 1000, 10 * 60_000);
-  }
-  const dateMs = Date.parse(headerVal);
-  if (Number.isFinite(dateMs) && dateMs > Date.now()) {
-    return Math.min(dateMs - Date.now(), 10 * 60_000);
-  }
-  return undefined;
-}
-
-function classifyProviderError(err: unknown): ClassifiedError {
-  const e = err as { status?: number; message?: string; retryAfterMs?: number };
-  const raw = e instanceof Error ? e.message : String(e?.message ?? err ?? "Unknown provider error");
-  const lower = raw.toLowerCase();
-  const statusFromMsg = raw.match(/\b(400|401|402|403|404|429|500|502|503|504)\b/);
-  const status = typeof e?.status === "number" ? e.status : statusFromMsg ? Number(statusFromMsg[1]) : 0;
-
-  if (status === 400 || lower.includes("invalid_argument")) {
-    return {
-      httpStatus: 400,
-      category: "bad_request",
-      retryableSameProvider: false,
-      failover: true, // Try next provider if request format failed on one provider
-      summary: "Upstream rejected request parameters (HTTP 400).",
-    };
-  }
-  if (status === 401 || status === 403 || lower.includes("api key not valid") || lower.includes("unauthorized") || lower.includes("permission_denied")) {
-    return {
-      httpStatus: status || 401,
-      category: "auth",
-      retryableSameProvider: false,
-      failover: true,
-      summary: `Authentication failed (HTTP ${status || 401}). Verify provider API key.`,
-    };
-  }
-  if (status === 429 || lower.includes("rate limit") || lower.includes("resource_exhausted") || lower.includes("quota")) {
-    const isQuota = lower.includes("quota") || lower.includes("resource_exhausted") || lower.includes("exceeded your current");
-    return {
-      httpStatus: 429,
-      category: isQuota ? "quota" : "rate_limit",
-      retryAfterMs: e?.retryAfterMs,
-      retryableSameProvider: false,
-      failover: true,
-      summary: isQuota ? "API quota exhausted (HTTP 429)." : "Rate limit reached (HTTP 429).",
-    };
-  }
-  if (status === 402 || lower.includes("insufficient credits") || lower.includes("payment required")) {
-    return {
-      httpStatus: 402,
-      category: "quota",
-      retryableSameProvider: false,
-      failover: true,
-      summary: "Provider quota or credits exhausted (HTTP 402).",
-    };
-  }
-  if (lower.includes("timeout") || lower.includes("aborted") || status === 504) {
-    return {
-      httpStatus: 504,
-      category: "timeout",
-      retryableSameProvider: false,
-      failover: true,
-      summary: "Provider timed out.",
-    };
-  }
-  if (status >= 500 || lower.includes("overloaded") || lower.includes("unavailable")) {
-    return {
-      httpStatus: status || 503,
-      category: "server",
-      retryableSameProvider: true,
-      failover: true,
-      summary: `Temporary upstream error (HTTP ${status || 503}).`,
-    };
-  }
-  return {
-    httpStatus: status || 502,
-    category: "unknown",
-    retryableSameProvider: false,
-    failover: true,
-    summary: "Provider request failed.",
-  };
-}
-
-function markFailure(id: AiProviderId, classified: ClassifiedError) {
   const st = runtimeState[id];
   st.lastCheckedAt = new Date().toISOString();
-  st.consecutiveFailures += 1;
+  st.lastClassification = classified.classification;
+  if (countFailure) {
+    st.consecutiveFailures += 1;
+  }
   st.lastError = classified.summary;
 
-  if (classified.category === "auth") {
+  if (classified.classification === "auth_error") {
     st.state = "auth_error";
-    st.cooldownUntil = Date.now() + 2 * 60_000; // Do not hammer invalid key on every request
-  } else if (classified.category === "quota") {
+    st.cooldownUntil = Date.now() + 90_000;
+  } else if (classified.classification === "model_unavailable") {
+    st.state = "model_unavailable";
+    st.cooldownUntil = Date.now() + 60_000;
+  } else if (classified.classification === "insufficient_quota") {
     st.state = "quota_exhausted";
-    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 5 * 60_000);
-  } else if (classified.category === "rate_limit") {
+    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 2 * 60_000);
+  } else if (classified.classification === "rate_limit") {
     st.state = "rate_limited";
-    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 60_000);
+    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 30_000);
+  } else if (classified.classification === "timeout") {
+    st.state = "timeout";
+    st.cooldownUntil = Date.now() + 15_000;
+  } else if (classified.classification === "network_error") {
+    st.state = "network_error";
+    if (st.consecutiveFailures >= 2) {
+      st.cooldownUntil = Date.now() + 20_000;
+    }
   } else {
     st.state = "unavailable";
-    if (st.consecutiveFailures >= 2 || classified.category === "timeout") {
-      st.cooldownUntil = Date.now() + 45_000; // Short circuit breaker
+    if (st.consecutiveFailures >= 2) {
+      st.cooldownUntil = Date.now() + 30_000;
     }
   }
 }
@@ -290,7 +231,11 @@ export function getAiProvidersHealth() {
         : st.consecutiveFailures > 0
           ? "half_open"
           : "closed";
-    const status: ProviderHealthState = !configured ? "unconfigured" : st.state;
+    // Auto-clear stale transient states once cooldown has elapsed
+    let status: ProviderHealthState = !configured ? "unconfigured" : st.state;
+    if (configured && !circuitOpen && (st.state === "rate_limited" || st.state === "timeout")) {
+      status = "unknown";
+    }
     const retryAfterSec = circuitOpen ? Math.max(1, Math.ceil((st.cooldownUntil - now) / 1000)) : 0;
 
     return {
@@ -306,6 +251,7 @@ export function getAiProvidersHealth() {
       // Explicitly distinguish "key configured" from "verified capable of generating responses"
       generationVerified: configured && st.state === "healthy",
       status,
+      lastClassification: configured ? st.lastClassification : "unconfigured",
       circuitState,
       retryAfterSec,
       activeModel: st.activeModel,
@@ -322,7 +268,7 @@ export function getAiProvidersHealth() {
     anyConfigured &&
     providers
       .filter((p) => p.configured)
-      .every((p) => p.status === "quota_exhausted" || p.status === "auth_error" || p.status === "rate_limited");
+      .every((p) => p.status === "quota_exhausted" || p.status === "auth_error" || p.status === "rate_limited" || p.status === "model_unavailable");
 
   return {
     providerOrder: order,
@@ -335,6 +281,7 @@ export function getAiProvidersHealth() {
       openWebRetrievalActive: true,
     },
     providers,
+    recentDiagnostics: getRecentAiDiagnostics(),
   };
 }
 
@@ -549,9 +496,19 @@ async function resolveGroqModel(apiKey: string): Promise<string> {
       return chatModels[0];
     }
   } catch (err) {
+    const classified = classifyAiError(err);
+    logAiDiagnostic({
+      provider: "groq",
+      model: "model_list",
+      requestSource: "groq_model_discovery",
+      httpStatus: classified.httpStatus,
+      classification: classified.classification,
+      durationMs: 0,
+      ok: false,
+      note: classified.summary,
+    });
     // Re-throw auth errors immediately so we do not waste a second call on a bad key
-    const classified = classifyProviderError(err);
-    if (classified.category === "auth") throw err;
+    if (classified.classification === "auth_error") throw err;
   }
 
   return override || GROQ_PREFERRED_MODELS[0];
@@ -721,8 +678,8 @@ async function callOpenRouter(params: {
       return { answer, model: data.model || model };
     } catch (err) {
       lastErr = err;
-      const cls = classifyProviderError(err);
-      if (cls.category === "auth" || cls.category === "quota") {
+      const cls = classifyAiError(err);
+      if (cls.classification === "auth_error" || cls.classification === "insufficient_quota") {
         throw err; // Do not retry invalid key or exhausted account
       }
     }
@@ -734,6 +691,14 @@ async function callOpenRouter(params: {
 // ---------------------------------------------------------------------------
 // Public Multi-Provider AI Search & Summarization Entrypoints
 // ---------------------------------------------------------------------------
+export interface AttemptedProviderResult {
+  provider: AiProviderId;
+  ok: boolean;
+  classification?: AiErrorClassification;
+  httpStatus?: number;
+  error?: string;
+}
+
 export interface MultiProviderAiResult {
   answer: string;
   citations: Citation[];
@@ -746,7 +711,7 @@ export interface MultiProviderAiResult {
   mode: AiMode;
   language: string;
   latencyMs: number;
-  attemptedProviders: Array<{ provider: AiProviderId; ok: boolean; error?: string }>;
+  attemptedProviders: AttemptedProviderResult[];
 }
 
 export async function runMultiProviderAiSearch(params: {
@@ -755,13 +720,15 @@ export async function runMultiProviderAiSearch(params: {
   language?: string;
   history?: Array<{ role: "user" | "assistant"; content: string }>;
   targetUrl?: string;
+  requestSource?: string;
 }): Promise<MultiProviderAiResult> {
   const mode: AiMode = params.mode ?? "overview";
   const language = params.language ?? "en";
+  const requestSource = params.requestSource ?? "ai_search";
   const startedAt = Date.now();
   const globalDeadline = startedAt + GLOBAL_AI_BUDGET_MS;
   const order = getAiProviderOrder();
-  const attempted: Array<{ provider: AiProviderId; ok: boolean; error?: string }> = [];
+  const attempted: AttemptedProviderResult[] = [];
 
   const systemInstruction = buildSystemInstruction(mode, language);
   let promptText = params.query.trim();
@@ -782,6 +749,7 @@ export async function runMultiProviderAiSearch(params: {
   };
 
   const configuredProviders = order.filter((id) => runtimeState[id].configured());
+  const unconfiguredProviders = order.filter((id) => !runtimeState[id].configured());
   if (configuredProviders.length === 0) {
     const err = new Error(
       "AI Search requires at least one configured provider key (GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY)."
@@ -790,9 +758,12 @@ export async function runMultiProviderAiSearch(params: {
     throw err;
   }
 
-  // First try non-open-circuit providers; if all circuits are open, try half-open probe only when budget allows
+  // First try non-open-circuit providers; if all circuits are open, probe the soonest-expiring provider once
   const readyProviders = configuredProviders.filter((id) => !isCircuitOpen(id));
-  const candidateQueue = readyProviders.length > 0 ? readyProviders : configuredProviders.slice(0, 1);
+  const candidateQueue =
+    readyProviders.length > 0
+      ? readyProviders
+      : [...configuredProviders].sort((a, b) => runtimeState[a].cooldownUntil - runtimeState[b].cooldownUntil).slice(0, 1);
 
   for (let i = 0; i < candidateQueue.length; i++) {
     const providerId = candidateQueue[i];
@@ -811,7 +782,17 @@ export async function runMultiProviderAiSearch(params: {
         });
         const latencyMs = Date.now() - providerStart;
         markSuccess("gemini", res.model, latencyMs);
-        attempted.push({ provider: "gemini", ok: true });
+        logAiDiagnostic({
+          provider: "gemini",
+          model: res.model,
+          requestSource,
+          httpStatus: 200,
+          classification: "ok",
+          durationMs: latencyMs,
+          ok: true,
+          fallbackUsed: isFallback,
+        });
+        attempted.push({ provider: "gemini", ok: true, classification: "ok", httpStatus: 200 });
         return {
           answer: res.answer,
           citations: res.citations,
@@ -832,7 +813,7 @@ export async function runMultiProviderAiSearch(params: {
       const evidence = await ensureEvidence();
       const postEvidenceTimeout = Math.min(perProviderTimeout, globalDeadline - Date.now() - 400);
       if (postEvidenceTimeout < 1500) {
-        throw new Error("Timeout budget exhausted before fallback call.");
+        throw new Error("Timeout after budget exhausted before fallback call.");
       }
 
       const completion =
@@ -854,7 +835,17 @@ export async function runMultiProviderAiSearch(params: {
 
       const latencyMs = Date.now() - providerStart;
       markSuccess(providerId, completion.model, latencyMs);
-      attempted.push({ provider: providerId, ok: true });
+      logAiDiagnostic({
+        provider: providerId,
+        model: completion.model,
+        requestSource,
+        httpStatus: 200,
+        classification: "ok",
+        durationMs: latencyMs,
+        ok: true,
+        fallbackUsed: isFallback,
+      });
+      attempted.push({ provider: providerId, ok: true, classification: "ok", httpStatus: 200 });
 
       const citations: Citation[] = evidence.items.map((item) => ({
         title: item.title,
@@ -877,57 +868,117 @@ export async function runMultiProviderAiSearch(params: {
         attemptedProviders: attempted,
       };
     } catch (err) {
-      const classified = classifyProviderError(err);
-      markFailure(providerId, classified);
-      attempted.push({ provider: providerId, ok: false, error: classified.summary });
-      // Optional single short exponential retry for transient 5xx only if budget > 10s
-      if (classified.retryableSameProvider && globalDeadline - Date.now() > 10_000) {
+      const durationMs = Date.now() - providerStart;
+      const classified = classifyAiError(err);
+      markFailure(providerId, classified, true);
+      logAiDiagnostic({
+        provider: providerId,
+        model: runtimeState[providerId].activeModel || (providerId === "gemini" ? GEMINI_MODEL : "auto"),
+        requestSource,
+        httpStatus: classified.httpStatus,
+        classification: classified.classification,
+        durationMs,
+        ok: false,
+        fallbackUsed: isFallback,
+        note: classified.summary,
+      });
+      attempted.push({
+        provider: providerId,
+        ok: false,
+        classification: classified.classification,
+        httpStatus: classified.httpStatus,
+        error: classified.summary,
+      });
+
+      // Optional single short retry for transient 5xx only (never count as a second failure tick!)
+      if (classified.retryableSameProvider && providerId === "gemini" && globalDeadline - Date.now() > 10_000) {
         await new Promise((r) => setTimeout(r, 250));
+        const retryStart = Date.now();
         try {
-          if (providerId === "gemini") {
-            const retryRes = await runAiSearch({ ...params, timeoutMs: 7000 });
-            markSuccess("gemini", retryRes.model, Date.now() - providerStart);
-            attempted[attempted.length - 1] = { provider: "gemini", ok: true };
-            return {
-              answer: retryRes.answer,
-              citations: retryRes.citations,
-              model: retryRes.model,
-              provider: "gemini",
-              providerLabel: PROVIDER_LABELS.gemini,
-              answerType: "ai_synthesis",
-              fallbackUsed: isFallback,
-              groundedBy: "Google Search Grounding",
-              mode,
-              language,
-              latencyMs: Date.now() - startedAt,
-              attemptedProviders: attempted,
-            };
-          }
+          const retryRes = await runAiSearch({ ...params, timeoutMs: 7000 });
+          markSuccess("gemini", retryRes.model, Date.now() - providerStart);
+          logAiDiagnostic({
+            provider: "gemini",
+            model: retryRes.model,
+            requestSource: `${requestSource}_retry`,
+            httpStatus: 200,
+            classification: "ok",
+            durationMs: Date.now() - retryStart,
+            ok: true,
+            fallbackUsed: isFallback,
+          });
+          attempted[attempted.length - 1] = { provider: "gemini", ok: true, classification: "ok", httpStatus: 200 };
+          return {
+            answer: retryRes.answer,
+            citations: retryRes.citations,
+            model: retryRes.model,
+            provider: "gemini",
+            providerLabel: PROVIDER_LABELS.gemini,
+            answerType: "ai_synthesis",
+            fallbackUsed: isFallback,
+            groundedBy: "Google Search Grounding",
+            mode,
+            language,
+            latencyMs: Date.now() - startedAt,
+            attemptedProviders: attempted,
+          };
         } catch (retryErr) {
-          const retryCls = classifyProviderError(retryErr);
-          markFailure(providerId, retryCls);
-          attempted[attempted.length - 1] = { provider: providerId, ok: false, error: retryCls.summary };
+          const retryCls = classifyAiError(retryErr);
+          markFailure(providerId, retryCls, false);
+          logAiDiagnostic({
+            provider: "gemini",
+            model: GEMINI_MODEL,
+            requestSource: `${requestSource}_retry`,
+            httpStatus: retryCls.httpStatus,
+            classification: retryCls.classification,
+            durationMs: Date.now() - retryStart,
+            ok: false,
+            fallbackUsed: isFallback,
+            note: retryCls.summary,
+          });
+          attempted[attempted.length - 1] = {
+            provider: "gemini",
+            ok: false,
+            classification: retryCls.classification,
+            httpStatus: retryCls.httpStatus,
+            error: retryCls.summary,
+          };
         }
       }
       if (!classified.failover) break;
     }
   }
 
-  // Never fabricate an answer when all providers are unavailable
-  const allQuota = attempted.length > 0 && attempted.every((a) => (a.error ?? "").toLowerCase().includes("quota") || (a.error ?? "").includes("429"));
-  const detailLines = attempted.map((a) => `${PROVIDER_LABELS[a.provider]}: ${a.error || "unavailable"}`).join("; ");
-  const missingFallbacks = DEFAULT_ORDER.filter((id) => !runtimeState[id].configured());
+  // Build an honest, precise error message based on ACTUAL classifications (never fabricate quota exhaustion!)
+  const realAttempts = attempted.filter((a) => a.classification !== "cooldown_skipped");
+  const allQuota =
+    realAttempts.length > 0 && realAttempts.every((a) => a.classification === "insufficient_quota");
+  const allRateOrQuota =
+    realAttempts.length > 0 &&
+    realAttempts.every((a) => a.classification === "insufficient_quota" || a.classification === "rate_limit");
+  const allCooldownSkipped = attempted.length > 0 && realAttempts.length === 0;
+
+  const detailParts = attempted.map((a) => `${PROVIDER_LABELS[a.provider]}: ${a.error || "unavailable"}`);
+  for (const u of unconfiguredProviders) {
+    detailParts.push(`${PROVIDER_LABELS[u]}: not configured`);
+  }
+  const detailLines = detailParts.join("; ");
+
   const hint =
-    missingFallbacks.length > 0
-      ? ` Configure ${missingFallbacks.map((id) => (id === "groq" ? "GROQ_API_KEY" : id === "openrouter" ? "OPENROUTER_API_KEY" : "GEMINI_API_KEY")).join(" or ")} for automatic fallback.`
+    unconfiguredProviders.length > 0
+      ? ` Configure ${unconfiguredProviders.map((id) => (id === "groq" ? "GROQ_API_KEY" : id === "openrouter" ? "OPENROUTER_API_KEY" : "GEMINI_API_KEY")).join(" or ")} for automatic fallback.`
       : "";
 
-  const finalErr = new Error(
-    allQuota
-      ? `AI Search is temporarily paused because all active AI providers reached their quota or rate limits (${detailLines}).${hint}`
-      : `All configured AI providers are temporarily unavailable (${detailLines}).${hint}`
-  ) as Error & { status?: number; attemptedProviders?: typeof attempted };
-  finalErr.status = allQuota ? 429 : 503;
+  const message = allQuota
+    ? `Configured AI providers reported insufficient quota or credits (${detailLines}).${hint}`
+    : allRateOrQuota
+      ? `Temporary rate limit reached on active AI provider(s) (${detailLines}). Please wait a moment and try again.${hint}`
+      : allCooldownSkipped
+        ? `AI provider(s) are briefly paused after an earlier error (${detailLines}). Please retry shortly.${hint}`
+        : `AI Search could not complete right now (${detailLines}).${hint}`;
+
+  const finalErr = new Error(message) as Error & { status?: number; attemptedProviders?: AttemptedProviderResult[] };
+  finalErr.status = allQuota || allRateOrQuota ? 429 : 503;
   finalErr.attemptedProviders = attempted;
   throw finalErr;
 }
@@ -957,8 +1008,11 @@ export async function runMultiProviderDocumentSummary(params: {
   const userPrompt = `Title: ${params.title}\n${params.authors?.length ? `Authors: ${params.authors.join(", ")}\n` : ""}${params.year ? `Year: ${params.year}\n` : ""}\nExcerpt:\n"""\n${params.text.trim().slice(0, 20_000)}\n"""\n\nSummarize strictly based on the excerpt above.`;
 
   const ready = configured.filter((id) => !isCircuitOpen(id));
-  const queue = ready.length > 0 ? ready : configured.slice(0, 1);
-  const errors: string[] = [];
+  const queue =
+    ready.length > 0
+      ? ready
+      : [...configured].sort((a, b) => runtimeState[a].cooldownUntil - runtimeState[b].cooldownUntil).slice(0, 1);
+  const errors: Array<{ provider: AiProviderId; classification: AiErrorClassification; summary: string }> = [];
 
   for (const id of queue) {
     const remaining = globalDeadline - Date.now();
@@ -968,14 +1022,34 @@ export async function runMultiProviderDocumentSummary(params: {
     try {
       if (id === "gemini") {
         const res = await runDocumentSummary({ ...params, timeoutMs });
-        markSuccess("gemini", res.model, Date.now() - tStart);
+        const durationMs = Date.now() - tStart;
+        markSuccess("gemini", res.model, durationMs);
+        logAiDiagnostic({
+          provider: "gemini",
+          model: res.model,
+          requestSource: "document_summary",
+          httpStatus: 200,
+          classification: "ok",
+          durationMs,
+          ok: true,
+        });
         return { ...res, provider: "gemini" as AiProviderId, providerLabel: PROVIDER_LABELS.gemini };
       }
       const res =
         id === "groq"
           ? await callGroq({ systemInstruction, userPrompt, evidence: [], timeoutMs })
           : await callOpenRouter({ systemInstruction, userPrompt, evidence: [], timeoutMs });
-      markSuccess(id, res.model, Date.now() - tStart);
+      const durationMs = Date.now() - tStart;
+      markSuccess(id, res.model, durationMs);
+      logAiDiagnostic({
+        provider: id,
+        model: res.model,
+        requestSource: "document_summary",
+        httpStatus: 200,
+        classification: "ok",
+        durationMs,
+        ok: true,
+      });
       return {
         summary: res.answer,
         model: res.model,
@@ -985,13 +1059,29 @@ export async function runMultiProviderDocumentSummary(params: {
         language: params.language ?? "en",
       };
     } catch (err) {
-      const cls = classifyProviderError(err);
-      markFailure(id, cls);
-      errors.push(`${PROVIDER_LABELS[id]}: ${cls.summary}`);
+      const durationMs = Date.now() - tStart;
+      const cls = classifyAiError(err);
+      markFailure(id, cls, true);
+      logAiDiagnostic({
+        provider: id,
+        model: runtimeState[id].activeModel || (id === "gemini" ? GEMINI_MODEL : "auto"),
+        requestSource: "document_summary",
+        httpStatus: cls.httpStatus,
+        classification: cls.classification,
+        durationMs,
+        ok: false,
+        note: cls.summary,
+      });
+      errors.push({ provider: id, classification: cls.classification, summary: cls.summary });
     }
   }
 
-  const finalErr = new Error(`Document summarization is temporarily unavailable (${errors.join("; ")}).`) as Error & { status?: number };
-  finalErr.status = errors.some((e) => e.includes("429") || e.toLowerCase().includes("quota")) ? 429 : 503;
+  const realErrors = errors.filter((e) => e.classification !== "cooldown_skipped");
+  const allRateOrQuota =
+    realErrors.length > 0 &&
+    realErrors.every((e) => e.classification === "rate_limit" || e.classification === "insufficient_quota");
+  const detailLines = errors.map((e) => `${PROVIDER_LABELS[e.provider]}: ${e.summary}`).join("; ");
+  const finalErr = new Error(`Document summarization is temporarily unavailable (${detailLines}).`) as Error & { status?: number };
+  finalErr.status = allRateOrQuota ? 429 : 503;
   throw finalErr;
 }

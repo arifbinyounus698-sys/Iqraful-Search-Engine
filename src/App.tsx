@@ -94,7 +94,17 @@ export default function App() {
   const [authModal, setAuthModal] = useState<"login" | "register" | null>(null);
   const [trending, setTrending] = useState<TrendingResponse | null>(null);
   const [trendingLoading, setTrendingLoading] = useState(true);
-  const [geminiStatus, setGeminiStatus] = useState<"online" | "quota_limited" | "unconfigured">("online");
+  const [geminiStatus, setGeminiStatus] = useState<
+    | "checking"
+    | "online"
+    | "unknown"
+    | "rate_limited"
+    | "quota_exhausted"
+    | "auth_error"
+    | "model_unavailable"
+    | "unavailable"
+    | "unconfigured"
+  >("checking");
   const [toast, setToast] = useState<string | null>(null);
   const [calculatorOpen, setCalculatorOpen] = useState(false);
   const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
@@ -159,16 +169,27 @@ export default function App() {
           if (!cancelled) setTrendingLoading(false);
         });
 
-      apiFetch<{ geminiConfigured?: boolean; geminiStatus?: "online" | "quota_limited" | "unconfigured" }>("/api/health")
+      apiFetch<{
+        geminiConfigured?: boolean;
+        geminiStatus?:
+          | "online"
+          | "unknown"
+          | "rate_limited"
+          | "quota_exhausted"
+          | "auth_error"
+          | "model_unavailable"
+          | "unavailable"
+          | "unconfigured";
+      }>("/api/health")
         .then((h) => {
           if (!cancelled) {
             setGeminiStatus(
-              h.geminiStatus ?? (h.geminiConfigured ? "online" : "unconfigured")
+              h.geminiStatus ?? (h.geminiConfigured ? "unknown" : "unconfigured")
             );
           }
         })
         .catch(() => {
-          if (!cancelled) setGeminiStatus("unconfigured");
+          if (!cancelled) setGeminiStatus("unavailable");
         });
     };
 

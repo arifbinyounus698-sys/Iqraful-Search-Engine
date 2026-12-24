@@ -413,7 +413,7 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
             curr ||
             (ev.reason
               ? `Live Voice session closed: ${ev.reason}`
-              : "Live Voice session could not be established. Check Gemini API quota or try again.")
+              : "Live Voice session could not be established. Please check your connection and try again.")
           );
           cleanupSession();
         }

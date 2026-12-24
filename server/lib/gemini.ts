@@ -1,65 +1,195 @@
 import { GoogleGenAI } from "@google/genai";
+import {
+  CooldownSkipError,
+  classifyAiError,
+  logAiDiagnostic,
+  type AiErrorClassification,
+} from "./aiDiagnostics.ts";
 
 export const GEMINI_MODEL = "gemini-helium";
 
 let cachedClient: GoogleGenAI | null = null;
-let quotaCooldownUntil = 0;
-let lastGeminiError: string | null = null;
+let cooldownUntil = 0;
+let lastGeminiClassification: AiErrorClassification | null = null;
+let lastGeminiErrorMessage: string | null = null;
 
 export function isGeminiConfigured(): boolean {
   const key = process.env.GEMINI_API_KEY;
   return Boolean(key && key.trim().length > 0 && key !== "MY_GEMINI_API_KEY");
 }
 
+export function getGeminiCooldownRemainingMs(): number {
+  return Math.max(0, cooldownUntil - Date.now());
+}
+
 export function isGeminiInQuotaCooldown(): boolean {
-  return Date.now() < quotaCooldownUntil;
+  return getGeminiCooldownRemainingMs() > 0;
+}
+
+export function clearGeminiCooldownState() {
+  cooldownUntil = 0;
+  lastGeminiClassification = "ok";
+  lastGeminiErrorMessage = null;
 }
 
 export function getGeminiHealthStatus(): {
   configured: boolean;
-  status: "online" | "quota_limited" | "unconfigured";
+  status:
+    | "online"
+    | "unknown"
+    | "rate_limited"
+    | "quota_exhausted"
+    | "auth_error"
+    | "model_unavailable"
+    | "unavailable"
+    | "unconfigured";
+  retryAfterSec: number;
   message?: string;
 } {
   if (!isGeminiConfigured()) {
-    return { configured: false, status: "unconfigured", message: "GEMINI_API_KEY is not configured." };
+    return {
+      configured: false,
+      status: "unconfigured",
+      retryAfterSec: 0,
+      message: "GEMINI_API_KEY is not configured.",
+    };
   }
-  if (isGeminiInQuotaCooldown()) {
+
+  const remainingMs = getGeminiCooldownRemainingMs();
+  if (remainingMs > 0) {
+    const retryAfterSec = Math.max(1, Math.ceil(remainingMs / 1000));
+    const status =
+      lastGeminiClassification === "insufficient_quota"
+        ? "quota_exhausted"
+        : lastGeminiClassification === "rate_limit"
+          ? "rate_limited"
+          : lastGeminiClassification === "auth_error"
+            ? "auth_error"
+            : lastGeminiClassification === "model_unavailable"
+              ? "model_unavailable"
+              : "unavailable";
     return {
       configured: true,
-      status: "quota_limited",
-      message: "Gemini API quota is currently exhausted. Check billing or tier limits in Settings > Secrets.",
+      status,
+      retryAfterSec,
+      message: lastGeminiErrorMessage || `Gemini is temporarily paused (${retryAfterSec}s remaining).`,
     };
   }
-  return { configured: true, status: "online" };
+
+  if (lastGeminiClassification === "ok") {
+    return { configured: true, status: "online", retryAfterSec: 0 };
+  }
+
+  return { configured: true, status: "unknown", retryAfterSec: 0 };
 }
 
-export function handleGeminiError(err: unknown): { status: number; message: string } {
-  const raw = err instanceof Error ? err.message : String(err ?? "AI request failed.");
-  const lower = raw.toLowerCase();
-  if (raw.includes("429") || lower.includes("quota") || lower.includes("resource_exhausted") || lower.includes("rate limit")) {
-    quotaCooldownUntil = Date.now() + 5 * 60_000;
-    lastGeminiError = "quota_exhausted";
+export function handleGeminiError(
+  err: unknown,
+  requestSource = "gemini_call",
+  durationMs = 0
+): { status: number; message: string; classification: AiErrorClassification } {
+  const classified = classifyAiError(err);
+
+  // Never extend cooldown or overwrite the underlying error when merely skipping locally
+  if (classified.isCooldownSkip) {
+    logAiDiagnostic({
+      provider: "gemini",
+      model: GEMINI_MODEL,
+      requestSource,
+      httpStatus: 0,
+      classification: "cooldown_skipped",
+      durationMs,
+      ok: false,
+      note: classified.summary,
+    });
+    const secs = Math.max(1, Math.ceil(getGeminiCooldownRemainingMs() / 1000));
+    return {
+      status: lastGeminiClassification === "insufficient_quota" || lastGeminiClassification === "rate_limit" ? 429 : 503,
+      message:
+        lastGeminiErrorMessage ||
+        `Gemini is temporarily paused for ${secs}s to avoid unnecessary retries.`,
+      classification: "cooldown_skipped",
+    };
+  }
+
+  lastGeminiClassification = classified.classification;
+  lastGeminiErrorMessage = classified.summary;
+
+  if (classified.classification === "insufficient_quota") {
+    cooldownUntil = Date.now() + (classified.retryAfterMs ?? 2 * 60_000);
+  } else if (classified.classification === "rate_limit") {
+    cooldownUntil = Date.now() + (classified.retryAfterMs ?? 30_000);
+  } else if (classified.classification === "auth_error") {
+    cooldownUntil = Date.now() + 90_000;
+  } else if (classified.classification === "model_unavailable") {
+    cooldownUntil = Date.now() + 60_000;
+  } else if (classified.classification === "timeout") {
+    cooldownUntil = Date.now() + 15_000;
+  }
+
+  logAiDiagnostic({
+    provider: "gemini",
+    model: GEMINI_MODEL,
+    requestSource,
+    httpStatus: classified.httpStatus,
+    classification: classified.classification,
+    durationMs,
+    ok: false,
+    note: classified.summary,
+  });
+
+  if (classified.classification === "insufficient_quota") {
+    return {
+      status: classified.httpStatus === 402 ? 402 : 429,
+      message:
+        "Gemini reported insufficient quota or credits. Verify your Gemini API billing/tier or configure Groq/OpenRouter fallback.",
+      classification: classified.classification,
+    };
+  }
+  if (classified.classification === "rate_limit") {
     return {
       status: 429,
-      message:
-        "AI Search is temporarily paused because the configured Gemini API key has reached its quota limit. Please check your Gemini API plan/billing or update GEMINI_API_KEY in Settings > Secrets.",
+      message: "Gemini temporarily hit a rate limit (HTTP 429). Please wait a moment and try again.",
+      classification: classified.classification,
     };
   }
-  if (raw.includes("401") || raw.includes("403") || lower.includes("api key not valid") || lower.includes("permission")) {
-    lastGeminiError = "auth_error";
+  if (classified.classification === "auth_error") {
     return {
       status: 502,
-      message: "The configured GEMINI_API_KEY was rejected by the upstream service. Please verify it in Settings > Secrets.",
+      message: "The configured GEMINI_API_KEY was rejected (HTTP 401/403). Please verify it in Settings > Secrets.",
+      classification: classified.classification,
     };
   }
-  if (lower.includes("timeout") || lower.includes("aborted")) {
-    return { status: 504, message: "AI Search timed out while contacting the model. Please try again." };
+  if (classified.classification === "model_unavailable") {
+    return {
+      status: 503,
+      message: `The configured Gemini model (${GEMINI_MODEL}) is currently unavailable (HTTP 404).`,
+      classification: classified.classification,
+    };
   }
-  return { status: 502, message: "AI Search is temporarily unavailable. Please try again shortly." };
+  if (classified.classification === "timeout") {
+    return {
+      status: 504,
+      message: "AI Search timed out while contacting Gemini. Please try again.",
+      classification: classified.classification,
+    };
+  }
+  if (classified.classification === "network_error") {
+    return {
+      status: 503,
+      message: "Network error while contacting Gemini. Please try again shortly.",
+      classification: classified.classification,
+    };
+  }
+  return {
+    status: classified.httpStatus >= 500 ? classified.httpStatus : 502,
+    message: "Gemini is temporarily unavailable. Please try again shortly.",
+    classification: classified.classification,
+  };
 }
 
 export function getLastGeminiError(): string | null {
-  return lastGeminiError;
+  return lastGeminiErrorMessage;
 }
 
 export function getGeminiClient(): GoogleGenAI {
@@ -193,7 +323,7 @@ export async function runAiSearch(params: {
   timeoutMs?: number;
 }) {
   if (isGeminiInQuotaCooldown()) {
-    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
   const mode: AiMode = params.mode ?? "overview";
@@ -243,8 +373,7 @@ export async function runAiSearch(params: {
   } finally {
     clearTimeout(timer);
   }
-  quotaCooldownUntil = 0;
-  lastGeminiError = null;
+  clearGeminiCooldownState();
 
   const answer = (interaction.output_text ?? "").trim();
   const citations = extractCitations(interaction);
@@ -265,7 +394,7 @@ export async function runVisionSearch(params: {
   language?: string;
 }) {
   if (isGeminiInQuotaCooldown()) {
-    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
   const langName = LANG_NAMES[params.language ?? "en"] ?? "English";
@@ -301,8 +430,7 @@ export async function runVisionSearch(params: {
   } finally {
     clearTimeout(timer);
   }
-  quotaCooldownUntil = 0;
-  lastGeminiError = null;
+  clearGeminiCooldownState();
 
   return {
     answer: (interaction.output_text ?? "").trim(),
@@ -313,7 +441,7 @@ export async function runVisionSearch(params: {
 
 export async function runGroundedWebSearch(query: string, language = "en") {
   if (isGeminiInQuotaCooldown()) {
-    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
   const langName = LANG_NAMES[language] ?? "English";
@@ -334,8 +462,7 @@ export async function runGroundedWebSearch(query: string, language = "en") {
   } finally {
     clearTimeout(timer);
   }
-  quotaCooldownUntil = 0;
-  lastGeminiError = null;
+  clearGeminiCooldownState();
 
   return {
     overview: (interaction.output_text ?? "").trim(),
@@ -361,7 +488,7 @@ export async function runDocumentSummary(params: {
   timeoutMs?: number;
 }) {
   if (isGeminiInQuotaCooldown()) {
-    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
   const langName = LANG_NAMES[params.language ?? "en"] ?? "English";
@@ -407,8 +534,7 @@ export async function runDocumentSummary(params: {
   } finally {
     clearTimeout(timer);
   }
-  quotaCooldownUntil = 0;
-  lastGeminiError = null;
+  clearGeminiCooldownState();
 
   return {
     summary: (interaction.output_text ?? "").trim(),
@@ -420,7 +546,7 @@ export async function runDocumentSummary(params: {
 
 export async function runGroundedShoppingSearch(query: string, language = "en") {
   if (isGeminiInQuotaCooldown()) {
-    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
   const langName = LANG_NAMES[language] ?? "English";
@@ -441,8 +567,7 @@ export async function runGroundedShoppingSearch(query: string, language = "en") 
   } finally {
     clearTimeout(timer);
   }
-  quotaCooldownUntil = 0;
-  lastGeminiError = null;
+  clearGeminiCooldownState();
 
   return {
     summary: (interaction.output_text ?? "").trim(),

@@ -64,6 +64,8 @@ export function AiSearchPanel({
   const [error, setError] = useState<string | null>(null);
   const [feedbackSent, setFeedbackSent] = useState<"helpful" | "not_helpful" | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const lastAutoQueryRef = useRef<string>("");
+  const inFlightKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -75,10 +77,15 @@ export function AiSearchPanel({
     const trimmed = promptText.trim();
     if (!trimmed) return;
 
+    const requestKey = `${activeMode}::${language}::${trimmed}`;
+    // Prevent duplicate concurrent requests for the exact same prompt/mode/language
+    if (inFlightKeyRef.current === requestKey) return;
+
     // Cancel any previous in-flight AI request to prevent duplicate traffic and stale overwrites
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    inFlightKeyRef.current = requestKey;
 
     setLoading(true);
     setError(null);
@@ -134,6 +141,7 @@ export function AiSearchPanel({
       setError((err as Error).message || "AI Search request failed.");
     } finally {
       if (abortRef.current === controller) {
+        inFlightKeyRef.current = null;
         setLoading(false);
       }
     }
@@ -144,11 +152,17 @@ export function AiSearchPanel({
   }, [initialMode]);
 
   useEffect(() => {
-    if (initialQuery.trim()) {
-      void executePrompt(initialQuery, true, initialMode);
+    const trimmed = initialQuery.trim();
+    if (!trimmed) {
+      lastAutoQueryRef.current = "";
+      return;
     }
+    const autoKey = `${initialMode}::${trimmed}`;
+    if (lastAutoQueryRef.current === autoKey) return;
+    lastAutoQueryRef.current = autoKey;
+    void executePrompt(trimmed, true, initialMode);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialQuery, initialMode, language]);
+  }, [initialQuery, initialMode]);
 
   const sendFeedback = async (rating: "helpful" | "not_helpful") => {
     if (!initialQuery && messages.length === 0) return;

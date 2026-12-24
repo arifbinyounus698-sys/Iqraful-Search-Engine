@@ -174,6 +174,7 @@ export async function searchWeb(params: {
   page?: number;
   domainFilter?: string;
   dateFilter?: string;
+  includeAi?: boolean;
 }) {
   const rawQuery = params.query.trim();
   const effectiveQuery = params.domainFilter?.trim()
@@ -263,7 +264,8 @@ export async function searchWeb(params: {
   // 3. Run parallel open web sources (Wikipedia + DuckDuckGo Instant Answer + optional fast Gemini Grounding)
   const parallelTasks: Array<Promise<void>> = [];
 
-  if (isGeminiConfigured() && !isGeminiInQuotaCooldown() && page === 1 && (results.length < 6 || !aiOverview)) {
+  // Only call Gemini grounded overview when explicitly requested (never silently on regular web search)
+  if (params.includeAi && isGeminiConfigured() && !isGeminiInQuotaCooldown() && page === 1 && !aiOverview) {
     parallelTasks.push(
       withTimeout(runGroundedWebSearch(effectiveQuery, lang), 4000)
         .then((grounded) => {
@@ -280,7 +282,7 @@ export async function searchWeb(params: {
           if (grounded.citations.length > 0) providersUsed.push("Gemini Google Search Grounding");
         })
         .catch((err) => {
-          handleGeminiError(err);
+          handleGeminiError(err, "web_search_grounding");
         })
     );
   }
@@ -1109,7 +1111,7 @@ export interface ShoppingProduct {
   provider: string;
 }
 
-export async function searchShopping(query: string, language = "en") {
+export async function searchShopping(query: string, language = "en", includeAi = false) {
   const products: ShoppingProduct[] = [];
   const providers: string[] = [];
   let summary = "";
@@ -1148,7 +1150,9 @@ export async function searchShopping(query: string, language = "en") {
     }
   }
 
-  if (products.length === 0 && isGeminiConfigured() && !isGeminiInQuotaCooldown()) {
+  // Do not silently invoke Gemini generation on Shopping searches when SerpAPI returns empty;
+  // only invoke if the user explicitly opts in via AI Search.
+  if (products.length === 0 && !serpKey && isGeminiConfigured() && !isGeminiInQuotaCooldown() && includeAi) {
     try {
       const grounded = await withTimeout(runGroundedShoppingSearch(query, language), 6000);
       summary = grounded.summary;
@@ -1163,7 +1167,7 @@ export async function searchShopping(query: string, language = "en") {
       }
       if (grounded.citations.length > 0 || summary) providers.push("Gemini Google Search Grounding");
     } catch (err) {
-      handleGeminiError(err);
+      handleGeminiError(err, "shopping_grounding");
     }
   }
 

@@ -7,7 +7,9 @@ import {
   runMultiProviderAiSearch,
   runMultiProviderDocumentSummary,
 } from "./lib/aiRouter.ts";
+import { logAiDiagnostic } from "./lib/aiDiagnostics.ts";
 import {
+  GEMINI_MODEL,
   getGeminiHealthStatus,
   handleGeminiError,
   isGeminiConfigured,
@@ -122,18 +124,26 @@ export function createApp() {
     const geminiHealth = getGeminiHealthStatus();
     const aiHealth = getAiProvidersHealth();
     const geminiEntry = aiHealth.providers.find((p) => p.id === "gemini");
-    const effectiveGeminiStatus =
-      geminiEntry?.status === "quota_exhausted" || geminiEntry?.status === "rate_limited"
-        ? "quota_limited"
-        : geminiEntry?.status === "auth_error" || geminiEntry?.status === "unavailable"
-          ? geminiEntry.status
-          : geminiHealth.status;
+    const effectiveGeminiStatus = !isGeminiConfigured()
+      ? "unconfigured"
+      : geminiEntry?.status === "quota_exhausted" ||
+          geminiEntry?.status === "rate_limited" ||
+          geminiEntry?.status === "auth_error" ||
+          geminiEntry?.status === "model_unavailable" ||
+          geminiEntry?.status === "unavailable"
+        ? geminiEntry.status
+        : geminiEntry?.status === "network_error" || geminiEntry?.status === "timeout"
+          ? "unavailable"
+          : geminiEntry?.status === "healthy"
+            ? "online"
+            : geminiHealth.status;
     res.json({
       ok: true,
       name: "Iqraful Global AI Search Engine",
       supabaseConfigured: isSupabaseConfigured(),
       geminiConfigured: isGeminiConfigured(),
       geminiStatus: effectiveGeminiStatus,
+      geminiRetryAfterSec: Math.max(geminiEntry?.retryAfterSec ?? 0, geminiHealth.retryAfterSec ?? 0),
       geminiGenerationVerified: Boolean(geminiEntry?.generationVerified),
       geminiMessage: geminiEntry?.lastError || geminiHealth.message,
       ai: aiHealth,
@@ -178,15 +188,25 @@ export function createApp() {
         error: "Live Voice requires GEMINI_API_KEY configured on the server.",
       });
     }
+    const start = Date.now();
     try {
       const issued = await mintLiveVoiceToken(parsed.data);
+      logAiDiagnostic({
+        provider: "gemini",
+        model: issued.model || LIVE_MODEL,
+        requestSource: "live_token",
+        httpStatus: 200,
+        classification: "ok",
+        durationMs: Date.now() - start,
+        ok: true,
+      });
       return res.json({
         ok: true,
         ...issued,
       });
     } catch (err) {
-      const mapped = handleGeminiError(err);
-      return res.status(mapped.status).json({ error: mapped.message });
+      const mapped = handleGeminiError(err, "live_token", Date.now() - start);
+      return res.status(mapped.status).json({ error: mapped.message, classification: mapped.classification });
     }
   });
 
@@ -491,12 +511,23 @@ export function createApp() {
     }
     try {
       const result = await runVisionSearch(parsed.data);
-      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs: Date.now() - start, ok: true });
+      const durationMs = Date.now() - start;
+      logAiDiagnostic({
+        provider: "gemini",
+        model: GEMINI_MODEL,
+        requestSource: "vision_search",
+        httpStatus: 200,
+        classification: "ok",
+        durationMs,
+        ok: true,
+      });
+      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs, ok: true });
       res.json(result);
     } catch (err) {
-      const mapped = handleGeminiError(err);
-      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs: Date.now() - start, ok: false, error: mapped.message });
-      res.status(mapped.status).json({ error: mapped.message });
+      const durationMs = Date.now() - start;
+      const mapped = handleGeminiError(err, "vision_search", durationMs);
+      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs, ok: false, error: mapped.message });
+      res.status(mapped.status).json({ error: mapped.message, classification: mapped.classification });
     }
   });
 

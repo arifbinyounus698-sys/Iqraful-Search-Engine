@@ -26,7 +26,16 @@ import type { AiMode, SearchCategory, TrendingResponse } from "../types/search";
 interface HomeSectionsProps {
   t: TranslationPack;
   theme: "dark" | "light";
-  geminiStatus: "online" | "quota_limited" | "unconfigured";
+  geminiStatus:
+    | "checking"
+    | "online"
+    | "unknown"
+    | "rate_limited"
+    | "quota_exhausted"
+    | "auth_error"
+    | "model_unavailable"
+    | "unavailable"
+    | "unconfigured";
   trending: TrendingResponse | null;
   trendingLoading: boolean;
   onQuickSearch: (query: string, category: SearchCategory) => void;
@@ -179,15 +188,31 @@ export function HomeSections({
               <span className="inline-flex items-center gap-1.5 rounded-full bg-white/25 px-2.5 py-0.5 text-[11px] font-semibold text-white shrink-0">
                 <span
                   className={`h-2 w-2 rounded-full ${
-                    geminiStatus === "online" ? "bg-emerald-300" : "bg-amber-300"
+                    geminiStatus === "online"
+                      ? "bg-emerald-300"
+                      : geminiStatus === "unknown" || geminiStatus === "checking"
+                        ? "bg-sky-200"
+                        : geminiStatus === "auth_error"
+                          ? "bg-rose-300"
+                          : "bg-amber-300"
                   }`}
                 />
                 <span>
                   {geminiStatus === "online"
                     ? "Online"
-                    : geminiStatus === "quota_limited"
-                      ? "Quota Limit"
-                      : "Key Needed"}
+                    : geminiStatus === "unknown" || geminiStatus === "checking"
+                      ? "Ready"
+                      : geminiStatus === "rate_limited"
+                        ? "Rate Limit"
+                        : geminiStatus === "quota_exhausted"
+                          ? "Quota Limit"
+                          : geminiStatus === "auth_error"
+                            ? "Auth Error"
+                            : geminiStatus === "model_unavailable"
+                              ? "Model Issue"
+                              : geminiStatus === "unavailable"
+                                ? "Unavailable"
+                                : "Key Needed"}
                 </span>
               </span>
             </div>
