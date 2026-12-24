@@ -15,6 +15,7 @@ import { ResultsView } from "./components/ResultsView";
 import { apiFetch, setAuthToken } from "./lib/api";
 import { BRAND_META } from "./lib/brand";
 import { getDirection, TRANSLATIONS } from "./lib/i18n";
+import { applyViewSeo, parseInitialRoute, syncBrowserUrl } from "./lib/seo";
 import type {
   AiMode,
   AppView,
@@ -46,10 +47,11 @@ const INFO_CONTENT: Record<InfoSection, { title: string; body: string }> = {
 };
 
 export default function App() {
-  const [view, setView] = useState<AppView>("home");
-  const [query, setQuery] = useState("");
-  const [submittedQuery, setSubmittedQuery] = useState("");
-  const [category, setCategory] = useState<SearchCategory>("web");
+  const initialRoute = parseInitialRoute();
+  const [view, setView] = useState<AppView>(initialRoute.view);
+  const [query, setQuery] = useState(initialRoute.query);
+  const [submittedQuery, setSubmittedQuery] = useState(initialRoute.query);
+  const [category, setCategory] = useState<SearchCategory>(initialRoute.category);
   const [aiMode, setAiMode] = useState<AiMode>("overview");
   const [language, setLanguage] = useState<SupportedLanguage>("en");
   const [theme, setTheme] = useState<"dark" | "light">(() => {
@@ -99,6 +101,22 @@ export default function App() {
   }, [language]);
 
   useEffect(() => {
+    applyViewSeo(view, view === "results" ? submittedQuery : undefined);
+  }, [view, submittedQuery]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseInitialRoute();
+      setView(next.view);
+      setQuery(next.query);
+      setSubmittedQuery(next.query);
+      setCategory(next.category);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
     setTrendingLoading(true);
     apiFetch<TrendingResponse>("/api/trending")
       .then((data) => setTrending(data))
@@ -122,6 +140,7 @@ export default function App() {
         setSubmittedQuery("");
       }
     }
+    syncBrowserUrl(nextView, nextView === "results" ? submittedQuery : undefined, nextCat ?? category);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
@@ -131,6 +150,7 @@ export default function App() {
     setSubmittedQuery(nextQuery);
     setCategory(cat);
     setView("results");
+    syncBrowserUrl("results", nextQuery, cat);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
@@ -202,6 +222,7 @@ export default function App() {
               onSelectCategory={(cat) => {
                 setCategory(cat);
                 setView("results");
+                syncBrowserUrl("results", "", cat);
                 window.scrollTo({ top: 0, behavior: "smooth" });
               }}
               onOpenTools={() => handleNavigate("tools")}

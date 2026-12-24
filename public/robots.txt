@@ -1,0 +1,22 @@
+# robots.txt for Iqraful — Global AI Search Engine
+# Production: https://iqraful-search-engine-a2ws.vercel.app
+
+User-agent: *
+Allow: /
+Allow: /tools
+Allow: /assets/
+Allow: /favicon.svg
+Allow: /site.webmanifest
+
+# Keep API endpoints and private/dynamic user areas out of search indexes
+Disallow: /api/
+Disallow: /dashboard
+Disallow: /admin
+Disallow: /chat
+Disallow: /search
+Disallow: /account
+Disallow: /profile
+Disallow: /history
+Disallow: /auth
+
+Sitemap: https://iqraful-search-engine-a2ws.vercel.app/sitemap.xml

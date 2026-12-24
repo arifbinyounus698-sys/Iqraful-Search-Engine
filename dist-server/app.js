@@ -2125,14 +2125,25 @@ User request: ${promptText}`;
     })),
     { type: "user_input", content: [{ type: "text", text: promptText }] }
   ] : promptText;
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    input,
-    system_instruction: systemInstruction,
-    tools,
-    generation_config: mode === "deep" ? { thinking_level: "high" } : { thinking_level: "low" },
-    store: false
-  });
+  const ac = new AbortController();
+  const timeoutMs = params.timeoutMs ?? 12e3;
+  const timer = setTimeout(() => ac.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        input,
+        system_instruction: systemInstruction,
+        tools,
+        generation_config: mode === "deep" ? { thinking_level: "high" } : { thinking_level: "low" },
+        store: false
+      },
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   quotaCooldownUntil = 0;
   lastGeminiError = null;
   const answer = (interaction.output_text ?? "").trim();
@@ -2154,24 +2165,34 @@ async function runVisionSearch(params) {
   const userPrompt = params.prompt?.trim() ? `${params.prompt.trim()}
 
 Also identify key objects, landmarks, text, or concepts in this image and search the web for verified information about them.` : "Identify what is shown in this image (objects, landmarks, text, species, or products), provide a clear explanation, list 3 suggested web search queries, and include verified web references where available.";
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    input: [
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("Timeout after 14000ms")), 14e3);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
       {
-        type: "image",
-        mime_type: params.mimeType,
-        data: params.imageBase64
+        model: GEMINI_MODEL,
+        input: [
+          {
+            type: "image",
+            mime_type: params.mimeType,
+            data: params.imageBase64
+          },
+          {
+            type: "text",
+            text: userPrompt
+          }
+        ],
+        system_instruction: `You are Iqraful Visual Search. Respond in ${langName}. Be truthful about what you can and cannot identify visually. Never invent brands, prices, or identities.`,
+        tools: [{ type: "google_search" }],
+        generation_config: { thinking_level: "low" },
+        store: false
       },
-      {
-        type: "text",
-        text: userPrompt
-      }
-    ],
-    system_instruction: `You are Iqraful Visual Search. Respond in ${langName}. Be truthful about what you can and cannot identify visually. Never invent brands, prices, or identities.`,
-    tools: [{ type: "google_search" }],
-    generation_config: { thinking_level: "low" },
-    store: false
-  });
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   quotaCooldownUntil = 0;
   lastGeminiError = null;
   return {
@@ -2186,13 +2207,23 @@ async function runGroundedWebSearch(query, language = "en") {
   }
   const ai = getGeminiClient();
   const langName = LANG_NAMES[language] ?? "English";
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    input: `Search the web for: "${query}". Provide a concise 2-sentence factual overview in ${langName} based strictly on grounded web results.`,
-    tools: [{ type: "google_search" }],
-    generation_config: { thinking_level: "minimal" },
-    store: false
-  });
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("Timeout after 6000ms")), 6e3);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        input: `Search the web for: "${query}". Provide a concise 2-sentence factual overview in ${langName} based strictly on grounded web results.`,
+        tools: [{ type: "google_search" }],
+        generation_config: { thinking_level: "minimal" },
+        store: false
+      },
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   quotaCooldownUntil = 0;
   lastGeminiError = null;
   return {
@@ -2221,9 +2252,15 @@ async function runDocumentSummary(params) {
     params.year ? `Year: ${params.year}` : "",
     params.sourceUrl && isSafeHttpUrl(params.sourceUrl) ? `Source: ${params.sourceUrl}` : ""
   ].filter(Boolean).join("\n");
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    input: `${metaLines}
+  const ac = new AbortController();
+  const timeoutMs = params.timeoutMs ?? 12e3;
+  const timer = setTimeout(() => ac.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        input: `${metaLines}
 
 Extracted Document Text:
 """
@@ -2231,12 +2268,17 @@ ${trimmedText}
 """
 
 Please summarize strictly based on the extracted text above.`,
-    system_instruction: `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided document text. Never fabricate citations, figures, or conclusions not present in the excerpt. If the excerpt is partial (e.g., first pages only), transparently mention that the summary covers the provided portion.
+        system_instruction: `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided document text. Never fabricate citations, figures, or conclusions not present in the excerpt. If the excerpt is partial (e.g., first pages only), transparently mention that the summary covers the provided portion.
 
 Style: ${styleInstructions[style]}`,
-    generation_config: { thinking_level: "low" },
-    store: false
-  });
+        generation_config: { thinking_level: "low" },
+        store: false
+      },
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   quotaCooldownUntil = 0;
   lastGeminiError = null;
   return {
@@ -2252,19 +2294,860 @@ async function runGroundedShoppingSearch(query, language = "en") {
   }
   const ai = getGeminiClient();
   const langName = LANG_NAMES[language] ?? "English";
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    input: `Search the live web for real products matching: "${query}". Respond in ${langName}. List real, currently available product names, official or major retailers, and verified guidance without inventing prices, ratings, or stock counts. If an exact live price is not verified in search results, omit it.`,
-    tools: [{ type: "google_search" }],
-    generation_config: { thinking_level: "low" },
-    store: false
-  });
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("Timeout after 6000ms")), 6e3);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        input: `Search the live web for real products matching: "${query}". Respond in ${langName}. List real, currently available product names, official or major retailers, and verified guidance without inventing prices, ratings, or stock counts. If an exact live price is not verified in search results, omit it.`,
+        tools: [{ type: "google_search" }],
+        generation_config: { thinking_level: "low" },
+        store: false
+      },
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   quotaCooldownUntil = 0;
   lastGeminiError = null;
   return {
     summary: (interaction.output_text ?? "").trim(),
     citations: extractCitations(interaction),
     model: GEMINI_MODEL
+  };
+}
+
+// server/lib/aiRouter.ts
+var DEFAULT_ORDER = ["gemini", "groq", "openrouter"];
+var GLOBAL_AI_BUDGET_MS = 24e3;
+var PROVIDER_TIMEOUT_MS = {
+  gemini: 11e3,
+  groq: 8500,
+  openrouter: 9500
+};
+var LANG_NAMES2 = {
+  en: "English",
+  bn: "Bengali (\u09AC\u09BE\u0982\u09B2\u09BE)",
+  ar: "Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629)",
+  hi: "Hindi (\u0939\u093F\u0928\u094D\u0926\u0940)",
+  ur: "Urdu (\u0627\u0631\u062F\u0648)"
+};
+var PROVIDER_LABELS = {
+  gemini: "Gemini",
+  groq: "Groq",
+  openrouter: "OpenRouter"
+};
+var runtimeState = {
+  gemini: {
+    configured: () => isGeminiConfigured(),
+    state: "unknown",
+    consecutiveFailures: 0,
+    cooldownUntil: 0,
+    lastCheckedAt: null,
+    lastSuccessAt: null,
+    lastLatencyMs: null,
+    lastError: null,
+    activeModel: GEMINI_MODEL
+  },
+  groq: {
+    configured: () => Boolean(process.env.GROQ_API_KEY?.trim()),
+    state: "unknown",
+    consecutiveFailures: 0,
+    cooldownUntil: 0,
+    lastCheckedAt: null,
+    lastSuccessAt: null,
+    lastLatencyMs: null,
+    lastError: null,
+    activeModel: null
+  },
+  openrouter: {
+    configured: () => Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+    state: "unknown",
+    consecutiveFailures: 0,
+    cooldownUntil: 0,
+    lastCheckedAt: null,
+    lastSuccessAt: null,
+    lastLatencyMs: null,
+    lastError: null,
+    activeModel: null
+  }
+};
+var MODEL_CACHE_TTL_MS = 10 * 6e4;
+var groqModelsCache = null;
+var openRouterFreeCache = null;
+var GROQ_PREFERRED_MODELS = [
+  "openai/gpt-oss-120b",
+  "llama-3.3-70b-versatile",
+  "qwen/qwen3-32b",
+  "qwen/qwen3.8-27b",
+  "openai/gpt-oss-20b",
+  "llama-3.1-8b-instant"
+];
+var OPENROUTER_PREFERRED_FREE = [
+  "openrouter/free",
+  "google/gemma-4-31b-it:free",
+  "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "google/gemma-4-26b-a4b-it:free",
+  "z-ai/glm-5.3:free"
+];
+function domainOf(urlStr) {
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    return parsed.hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+function getAiProviderOrder() {
+  const raw = process.env.AI_PROVIDER_ORDER?.trim();
+  if (!raw) return [...DEFAULT_ORDER];
+  const parsed = raw.split(",").map((s) => s.trim().toLowerCase()).filter((s) => s === "gemini" || s === "groq" || s === "openrouter");
+  if (parsed.length === 0) return [...DEFAULT_ORDER];
+  const unique = Array.from(new Set(parsed));
+  for (const id of DEFAULT_ORDER) {
+    if (!unique.includes(id)) unique.push(id);
+  }
+  return unique;
+}
+function isCircuitOpen(id) {
+  const st = runtimeState[id];
+  return st.cooldownUntil > Date.now();
+}
+function markSuccess(id, model, latencyMs) {
+  const st = runtimeState[id];
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  st.state = "healthy";
+  st.consecutiveFailures = 0;
+  st.cooldownUntil = 0;
+  st.lastCheckedAt = nowIso;
+  st.lastSuccessAt = nowIso;
+  st.lastLatencyMs = latencyMs;
+  st.lastError = null;
+  st.activeModel = model;
+}
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return void 0;
+  const numeric = Number(headerVal.trim());
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return Math.min(numeric * 1e3, 10 * 6e4);
+  }
+  const dateMs = Date.parse(headerVal);
+  if (Number.isFinite(dateMs) && dateMs > Date.now()) {
+    return Math.min(dateMs - Date.now(), 10 * 6e4);
+  }
+  return void 0;
+}
+function classifyProviderError(err) {
+  const e = err;
+  const raw = e instanceof Error ? e.message : String(e?.message ?? err ?? "Unknown provider error");
+  const lower = raw.toLowerCase();
+  const statusFromMsg = raw.match(/\b(400|401|402|403|404|429|500|502|503|504)\b/);
+  const status = typeof e?.status === "number" ? e.status : statusFromMsg ? Number(statusFromMsg[1]) : 0;
+  if (status === 400 || lower.includes("invalid_argument")) {
+    return {
+      httpStatus: 400,
+      category: "bad_request",
+      retryableSameProvider: false,
+      failover: true,
+      // Try next provider if request format failed on one provider
+      summary: "Upstream rejected request parameters (HTTP 400)."
+    };
+  }
+  if (status === 401 || status === 403 || lower.includes("api key not valid") || lower.includes("unauthorized") || lower.includes("permission_denied")) {
+    return {
+      httpStatus: status || 401,
+      category: "auth",
+      retryableSameProvider: false,
+      failover: true,
+      summary: `Authentication failed (HTTP ${status || 401}). Verify provider API key.`
+    };
+  }
+  if (status === 429 || lower.includes("rate limit") || lower.includes("resource_exhausted") || lower.includes("quota")) {
+    const isQuota = lower.includes("quota") || lower.includes("resource_exhausted") || lower.includes("exceeded your current");
+    return {
+      httpStatus: 429,
+      category: isQuota ? "quota" : "rate_limit",
+      retryAfterMs: e?.retryAfterMs,
+      retryableSameProvider: false,
+      failover: true,
+      summary: isQuota ? "API quota exhausted (HTTP 429)." : "Rate limit reached (HTTP 429)."
+    };
+  }
+  if (status === 402 || lower.includes("insufficient credits") || lower.includes("payment required")) {
+    return {
+      httpStatus: 402,
+      category: "quota",
+      retryableSameProvider: false,
+      failover: true,
+      summary: "Provider quota or credits exhausted (HTTP 402)."
+    };
+  }
+  if (lower.includes("timeout") || lower.includes("aborted") || status === 504) {
+    return {
+      httpStatus: 504,
+      category: "timeout",
+      retryableSameProvider: false,
+      failover: true,
+      summary: "Provider timed out."
+    };
+  }
+  if (status >= 500 || lower.includes("overloaded") || lower.includes("unavailable")) {
+    return {
+      httpStatus: status || 503,
+      category: "server",
+      retryableSameProvider: true,
+      failover: true,
+      summary: `Temporary upstream error (HTTP ${status || 503}).`
+    };
+  }
+  return {
+    httpStatus: status || 502,
+    category: "unknown",
+    retryableSameProvider: false,
+    failover: true,
+    summary: "Provider request failed."
+  };
+}
+function markFailure(id, classified) {
+  const st = runtimeState[id];
+  st.lastCheckedAt = (/* @__PURE__ */ new Date()).toISOString();
+  st.consecutiveFailures += 1;
+  st.lastError = classified.summary;
+  if (classified.category === "auth") {
+    st.state = "auth_error";
+    st.cooldownUntil = Date.now() + 2 * 6e4;
+  } else if (classified.category === "quota") {
+    st.state = "quota_exhausted";
+    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 5 * 6e4);
+  } else if (classified.category === "rate_limit") {
+    st.state = "rate_limited";
+    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 6e4);
+  } else {
+    st.state = "unavailable";
+    if (st.consecutiveFailures >= 2 || classified.category === "timeout") {
+      st.cooldownUntil = Date.now() + 45e3;
+    }
+  }
+}
+function getAiProvidersHealth() {
+  const order = getAiProviderOrder();
+  const now = Date.now();
+  const providers = order.map((id) => {
+    const st = runtimeState[id];
+    const configured = st.configured();
+    const circuitOpen = configured && st.cooldownUntil > now;
+    const circuitState = !configured ? "disabled" : circuitOpen ? "open" : st.consecutiveFailures > 0 ? "half_open" : "closed";
+    const status = !configured ? "unconfigured" : st.state;
+    const retryAfterSec = circuitOpen ? Math.max(1, Math.ceil((st.cooldownUntil - now) / 1e3)) : 0;
+    return {
+      id,
+      label: PROVIDER_LABELS[id],
+      envVar: id === "gemini" ? "GEMINI_API_KEY" : id === "groq" ? "GROQ_API_KEY" : "OPENROUTER_API_KEY",
+      configured,
+      // Explicitly distinguish "key configured" from "verified capable of generating responses"
+      generationVerified: configured && st.state === "healthy",
+      status,
+      circuitState,
+      retryAfterSec,
+      activeModel: st.activeModel,
+      lastCheckedAt: st.lastCheckedAt,
+      lastSuccessAt: st.lastSuccessAt,
+      lastLatencyMs: st.lastLatencyMs,
+      lastError: configured ? st.lastError : null
+    };
+  });
+  const anyConfigured = providers.some((p) => p.configured);
+  const anyVerifiedHealthy = providers.some((p) => p.status === "healthy");
+  const allConfiguredBlocked = anyConfigured && providers.filter((p) => p.configured).every((p) => p.status === "quota_exhausted" || p.status === "auth_error" || p.status === "rate_limited");
+  return {
+    providerOrder: order,
+    anyConfigured,
+    anyVerifiedHealthy,
+    allConfiguredBlocked,
+    retrievalSupport: {
+      tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
+      serpapiConfigured: Boolean(process.env.SERPAPI_KEY?.trim()),
+      openWebRetrievalActive: true
+    },
+    providers
+  };
+}
+function isAnyAiProviderConfigured() {
+  return runtimeState.gemini.configured() || runtimeState.groq.configured() || runtimeState.openrouter.configured();
+}
+async function fetchJsonWithAbort(url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    if (!res.ok) {
+      const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+      let bodyText = "";
+      try {
+        bodyText = (await res.text()).slice(0, 350);
+      } catch {
+      }
+      const err = new Error(`HTTP ${res.status}: ${bodyText}`);
+      err.status = res.status;
+      err.retryAfterMs = retryAfterMs;
+      throw err;
+    }
+    const data = await res.json();
+    return { data, headers: res.headers };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function retrieveWebEvidence(query, language, maxMs = 3500) {
+  const trimmed = query.trim().slice(0, 260);
+  if (!trimmed) return { items: [], sourceLabel: "none" };
+  const tavilyKey = process.env.TAVILY_API_KEY?.trim();
+  if (tavilyKey) {
+    try {
+      const { data } = await fetchJsonWithAbort(
+        "https://api.tavily.com/search",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            api_key: tavilyKey,
+            query: trimmed,
+            max_results: 6,
+            include_answer: false
+            // Tavily is used for web evidence retrieval only
+          })
+        },
+        maxMs
+      );
+      const items2 = [];
+      for (const r of data.results ?? []) {
+        if (r.title && r.url && isSafeHttpUrl(r.url)) {
+          items2.push({
+            title: r.title.trim(),
+            url: r.url.trim(),
+            domain: domainOf(r.url),
+            snippet: (r.content ?? "").replace(/\s+/g, " ").trim().slice(0, 420)
+          });
+        }
+      }
+      if (items2.length > 0) {
+        return { items: items2, sourceLabel: "Tavily Web Retrieval" };
+      }
+    } catch {
+    }
+  }
+  const wikiLang = ["en", "bn", "ar", "hi", "ur"].includes(language) ? language : "en";
+  const items = [];
+  const seen = /* @__PURE__ */ new Set();
+  await Promise.all([
+    fetchJsonWithAbort(
+      `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch=${encodeURIComponent(trimmed)}`,
+      { headers: { "User-Agent": "IqrafulGlobalSearch/1.0" } },
+      Math.min(maxMs, 2800)
+    ).then(({ data }) => {
+      for (const s of data.query?.search ?? []) {
+        if (!s.title || !s.pageid) continue;
+        const url = `https://${wikiLang}.wikipedia.org/?curid=${s.pageid}`;
+        if (seen.has(url)) continue;
+        seen.add(url);
+        items.push({
+          title: s.title,
+          url,
+          domain: `${wikiLang}.wikipedia.org`,
+          snippet: (s.snippet ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 350)
+        });
+      }
+    }).catch(() => {
+    }),
+    fetchJsonWithAbort(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(trimmed)}&format=json&no_html=1&skip_disambig=1`,
+      { headers: { "User-Agent": "IqrafulGlobalSearch/1.0" } },
+      Math.min(maxMs, 2800)
+    ).then(({ data }) => {
+      if (data.AbstractText && data.AbstractURL && isSafeHttpUrl(data.AbstractURL) && !seen.has(data.AbstractURL)) {
+        seen.add(data.AbstractURL);
+        items.push({
+          title: data.Heading || trimmed,
+          url: data.AbstractURL,
+          domain: domainOf(data.AbstractURL),
+          snippet: data.AbstractText.slice(0, 400)
+        });
+      }
+      for (const t of (data.RelatedTopics ?? []).slice(0, 3)) {
+        if (t.Text && t.FirstURL && isSafeHttpUrl(t.FirstURL) && !seen.has(t.FirstURL)) {
+          seen.add(t.FirstURL);
+          items.push({
+            title: t.Text.split(" - ")[0]?.slice(0, 90) || trimmed,
+            url: t.FirstURL,
+            domain: domainOf(t.FirstURL),
+            snippet: t.Text.slice(0, 300)
+          });
+        }
+      }
+    }).catch(() => {
+    })
+  ]);
+  return {
+    items: items.slice(0, 6),
+    sourceLabel: items.length > 0 ? "Wikipedia + DuckDuckGo Retrieval" : "none"
+  };
+}
+async function resolveGroqModel(apiKey) {
+  const override = process.env.GROQ_MODEL?.trim();
+  if (groqModelsCache && groqModelsCache.expiresAt > Date.now()) {
+    if (override && groqModelsCache.models.includes(override)) return override;
+    for (const preferred of GROQ_PREFERRED_MODELS) {
+      if (groqModelsCache.models.includes(preferred)) return preferred;
+    }
+    if (groqModelsCache.models.length > 0) return groqModelsCache.models[0];
+  }
+  try {
+    const { data } = await fetchJsonWithAbort(
+      "https://api.groq.com/openai/v1/models",
+      {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: "application/json"
+        }
+      },
+      3500
+    );
+    const excludePattern = /whisper|guard|orpheus|tts|embed|playai|distil/i;
+    const chatModels = (data.data ?? []).filter((m) => m.id && m.active !== false && !excludePattern.test(m.id)).map((m) => m.id);
+    if (chatModels.length > 0) {
+      groqModelsCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: chatModels };
+      if (override && chatModels.includes(override)) return override;
+      for (const preferred of GROQ_PREFERRED_MODELS) {
+        if (chatModels.includes(preferred)) return preferred;
+      }
+      const qwenMatch = chatModels.find((id) => /qwen/i.test(id));
+      if (qwenMatch) return qwenMatch;
+      const llamaMatch = chatModels.find((id) => /llama/i.test(id));
+      if (llamaMatch) return llamaMatch;
+      return chatModels[0];
+    }
+  } catch (err) {
+    const classified = classifyProviderError(err);
+    if (classified.category === "auth") throw err;
+  }
+  return override || GROQ_PREFERRED_MODELS[0];
+}
+async function resolveOpenRouterFreeModels() {
+  const override = process.env.OPENROUTER_MODEL?.trim();
+  if (openRouterFreeCache && openRouterFreeCache.expiresAt > Date.now()) {
+    return override ? [override, ...openRouterFreeCache.models.filter((m) => m !== override)] : openRouterFreeCache.models;
+  }
+  try {
+    const { data } = await fetchJsonWithAbort(
+      "https://openrouter.ai/api/v1/models",
+      { headers: { Accept: "application/json" } },
+      3500
+    );
+    const excludePattern = /lyria|image|audio|whisper|embed|tts|rerank|toolcall/i;
+    const freeIds = (data.data ?? []).filter((m) => {
+      if (!m.id || excludePattern.test(m.id)) return false;
+      if (m.id === "openrouter/free") return true;
+      if (m.id.endsWith(":free")) return true;
+      const p = Number(m.pricing?.prompt ?? 1);
+      const c = Number(m.pricing?.completion ?? 1);
+      return p === 0 && c === 0;
+    }).map((m) => m.id);
+    if (freeIds.length > 0) {
+      const ordered = [];
+      for (const p of OPENROUTER_PREFERRED_FREE) {
+        if (freeIds.includes(p)) ordered.push(p);
+      }
+      for (const id of freeIds) {
+        if (!ordered.includes(id)) ordered.push(id);
+      }
+      openRouterFreeCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: ordered.slice(0, 8) };
+      return override ? [override, ...openRouterFreeCache.models.filter((m) => m !== override)] : openRouterFreeCache.models;
+    }
+  } catch {
+  }
+  return override ? [override, "openrouter/free"] : ["openrouter/free"];
+}
+function buildOpenAiMessages(params) {
+  const evidenceBlock = params.evidence.length > 0 ? `
+
+Retrieved web evidence (cite using [1], [2], etc. ONLY when supported; never invent URLs or facts not in these sources):
+${params.evidence.map((e, i) => `[${i + 1}] ${e.title} (${e.domain}) \u2014 ${e.snippet}`).join("\n")}` : "\n\nNote: Live web search grounding was unavailable for this fallback turn. Be transparent if a question depends on breaking real-time events or prices.";
+  const msgs = [
+    { role: "system", content: `${params.systemInstruction}${evidenceBlock}` }
+  ];
+  for (const h of (params.history ?? []).slice(-8)) {
+    msgs.push({ role: h.role, content: h.content.slice(0, 3500) });
+  }
+  msgs.push({ role: "user", content: params.userPrompt });
+  return msgs;
+}
+async function callGroq(params) {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey) throw new Error("GROQ_API_KEY is not configured.");
+  const model = await resolveGroqModel(apiKey);
+  const { data } = await fetchJsonWithAbort(
+    "https://api.groq.com/openai/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model,
+        messages: buildOpenAiMessages(params),
+        max_tokens: 1400
+      })
+    },
+    params.timeoutMs
+  );
+  const answer = (data.choices?.[0]?.message?.content ?? "").trim();
+  if (!answer) {
+    throw new Error("Groq returned an empty response.");
+  }
+  return { answer, model: data.model || model };
+}
+async function callOpenRouter(params) {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey) throw new Error("OPENROUTER_API_KEY is not configured.");
+  const candidates = await resolveOpenRouterFreeModels();
+  const appUrl = process.env.APP_URL?.trim() || "https://iqraful-search-engine-a2ws.vercel.app";
+  const deadline = Date.now() + params.timeoutMs;
+  let lastErr = null;
+  for (const model of candidates.slice(0, 2)) {
+    const remaining = deadline - Date.now();
+    if (remaining < 1500) break;
+    try {
+      const { data } = await fetchJsonWithAbort(
+        "https://openrouter.ai/api/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+            "HTTP-Referer": appUrl,
+            "X-Title": "Iqraful Global AI Search"
+          },
+          body: JSON.stringify({
+            model,
+            messages: buildOpenAiMessages(params),
+            max_tokens: 1300
+          })
+        },
+        Math.min(remaining, 7500)
+      );
+      const answer = (data.choices?.[0]?.message?.content ?? "").trim();
+      if (!answer) {
+        lastErr = new Error("OpenRouter returned an empty response.");
+        continue;
+      }
+      return { answer, model: data.model || model };
+    } catch (err) {
+      lastErr = err;
+      const cls = classifyProviderError(err);
+      if (cls.category === "auth" || cls.category === "quota") {
+        throw err;
+      }
+    }
+  }
+  throw lastErr ?? new Error("No OpenRouter free model responded.");
+}
+async function runMultiProviderAiSearch(params) {
+  const mode = params.mode ?? "overview";
+  const language = params.language ?? "en";
+  const startedAt = Date.now();
+  const globalDeadline = startedAt + GLOBAL_AI_BUDGET_MS;
+  const order = getAiProviderOrder();
+  const attempted = [];
+  const systemInstruction = buildSystemInstruction(mode, language);
+  let promptText = params.query.trim();
+  if (params.targetUrl && isSafeHttpUrl(params.targetUrl)) {
+    promptText = `Source URL to examine: ${params.targetUrl}
+
+User request: ${promptText}`;
+  }
+  let cachedEvidence = null;
+  const ensureEvidence = async () => {
+    if (cachedEvidence) return cachedEvidence;
+    const remaining = globalDeadline - Date.now();
+    if (remaining < 4500) {
+      cachedEvidence = { items: [], sourceLabel: "none" };
+      return cachedEvidence;
+    }
+    cachedEvidence = await retrieveWebEvidence(params.query, language, Math.min(3500, remaining - 3e3));
+    return cachedEvidence;
+  };
+  const configuredProviders = order.filter((id) => runtimeState[id].configured());
+  if (configuredProviders.length === 0) {
+    const err = new Error(
+      "AI Search requires at least one configured provider key (GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY)."
+    );
+    err.status = 503;
+    throw err;
+  }
+  const readyProviders = configuredProviders.filter((id) => !isCircuitOpen(id));
+  const candidateQueue = readyProviders.length > 0 ? readyProviders : configuredProviders.slice(0, 1);
+  for (let i = 0; i < candidateQueue.length; i++) {
+    const providerId = candidateQueue[i];
+    const remainingBudget = globalDeadline - Date.now();
+    if (remainingBudget < 2e3) break;
+    const perProviderTimeout = Math.min(PROVIDER_TIMEOUT_MS[providerId], remainingBudget - 500);
+    const providerStart = Date.now();
+    const isFallback = i > 0 || providerId !== order[0];
+    try {
+      if (providerId === "gemini") {
+        const res = await runAiSearch({
+          ...params,
+          timeoutMs: perProviderTimeout
+        });
+        const latencyMs2 = Date.now() - providerStart;
+        markSuccess("gemini", res.model, latencyMs2);
+        attempted.push({ provider: "gemini", ok: true });
+        return {
+          answer: res.answer,
+          citations: res.citations,
+          model: res.model,
+          provider: "gemini",
+          providerLabel: PROVIDER_LABELS.gemini,
+          answerType: "ai_synthesis",
+          fallbackUsed: isFallback,
+          groundedBy: "Google Search Grounding",
+          mode,
+          language,
+          latencyMs: Date.now() - startedAt,
+          attemptedProviders: attempted
+        };
+      }
+      const evidence = await ensureEvidence();
+      const postEvidenceTimeout = Math.min(perProviderTimeout, globalDeadline - Date.now() - 400);
+      if (postEvidenceTimeout < 1500) {
+        throw new Error("Timeout budget exhausted before fallback call.");
+      }
+      const completion = providerId === "groq" ? await callGroq({
+        systemInstruction,
+        userPrompt: promptText,
+        history: params.history,
+        evidence: evidence.items,
+        timeoutMs: postEvidenceTimeout
+      }) : await callOpenRouter({
+        systemInstruction,
+        userPrompt: promptText,
+        history: params.history,
+        evidence: evidence.items,
+        timeoutMs: postEvidenceTimeout
+      });
+      const latencyMs = Date.now() - providerStart;
+      markSuccess(providerId, completion.model, latencyMs);
+      attempted.push({ provider: providerId, ok: true });
+      const citations = evidence.items.map((item) => ({
+        title: item.title,
+        url: item.url,
+        domain: item.domain
+      }));
+      return {
+        answer: completion.answer,
+        citations,
+        model: completion.model,
+        provider: providerId,
+        providerLabel: PROVIDER_LABELS[providerId],
+        answerType: "ai_synthesis",
+        fallbackUsed: isFallback,
+        groundedBy: evidence.sourceLabel !== "none" ? evidence.sourceLabel : "Model knowledge (no live web evidence retrieved)",
+        mode,
+        language,
+        latencyMs: Date.now() - startedAt,
+        attemptedProviders: attempted
+      };
+    } catch (err) {
+      const classified = classifyProviderError(err);
+      markFailure(providerId, classified);
+      attempted.push({ provider: providerId, ok: false, error: classified.summary });
+      if (classified.retryableSameProvider && globalDeadline - Date.now() > 1e4) {
+        await new Promise((r) => setTimeout(r, 250));
+        try {
+          if (providerId === "gemini") {
+            const retryRes = await runAiSearch({ ...params, timeoutMs: 7e3 });
+            markSuccess("gemini", retryRes.model, Date.now() - providerStart);
+            attempted[attempted.length - 1] = { provider: "gemini", ok: true };
+            return {
+              answer: retryRes.answer,
+              citations: retryRes.citations,
+              model: retryRes.model,
+              provider: "gemini",
+              providerLabel: PROVIDER_LABELS.gemini,
+              answerType: "ai_synthesis",
+              fallbackUsed: isFallback,
+              groundedBy: "Google Search Grounding",
+              mode,
+              language,
+              latencyMs: Date.now() - startedAt,
+              attemptedProviders: attempted
+            };
+          }
+        } catch (retryErr) {
+          const retryCls = classifyProviderError(retryErr);
+          markFailure(providerId, retryCls);
+          attempted[attempted.length - 1] = { provider: providerId, ok: false, error: retryCls.summary };
+        }
+      }
+      if (!classified.failover) break;
+    }
+  }
+  const allQuota = attempted.length > 0 && attempted.every((a) => (a.error ?? "").toLowerCase().includes("quota") || (a.error ?? "").includes("429"));
+  const detailLines = attempted.map((a) => `${PROVIDER_LABELS[a.provider]}: ${a.error || "unavailable"}`).join("; ");
+  const missingFallbacks = DEFAULT_ORDER.filter((id) => !runtimeState[id].configured());
+  const hint = missingFallbacks.length > 0 ? ` Configure ${missingFallbacks.map((id) => id === "groq" ? "GROQ_API_KEY" : id === "openrouter" ? "OPENROUTER_API_KEY" : "GEMINI_API_KEY").join(" or ")} for automatic fallback.` : "";
+  const finalErr = new Error(
+    allQuota ? `AI Search is temporarily paused because all active AI providers reached their quota or rate limits (${detailLines}).${hint}` : `All configured AI providers are temporarily unavailable (${detailLines}).${hint}`
+  );
+  finalErr.status = allQuota ? 429 : 503;
+  finalErr.attemptedProviders = attempted;
+  throw finalErr;
+}
+async function runMultiProviderDocumentSummary(params) {
+  const startedAt = Date.now();
+  const globalDeadline = startedAt + GLOBAL_AI_BUDGET_MS;
+  const order = getAiProviderOrder();
+  const langName = LANG_NAMES2[params.language ?? "en"] ?? "English";
+  const configured = order.filter((id) => runtimeState[id].configured());
+  if (configured.length === 0) {
+    const err = new Error("Document summarization requires an AI provider key on the server.");
+    err.status = 503;
+    throw err;
+  }
+  const systemInstruction = `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided excerpt. Never invent citations or numbers not in the text. Style: ${params.style ?? "executive"}.`;
+  const userPrompt = `Title: ${params.title}
+${params.authors?.length ? `Authors: ${params.authors.join(", ")}
+` : ""}${params.year ? `Year: ${params.year}
+` : ""}
+Excerpt:
+"""
+${params.text.trim().slice(0, 2e4)}
+"""
+
+Summarize strictly based on the excerpt above.`;
+  const ready = configured.filter((id) => !isCircuitOpen(id));
+  const queue = ready.length > 0 ? ready : configured.slice(0, 1);
+  const errors = [];
+  for (const id of queue) {
+    const remaining = globalDeadline - Date.now();
+    if (remaining < 2e3) break;
+    const tStart = Date.now();
+    const timeoutMs = Math.min(PROVIDER_TIMEOUT_MS[id], remaining - 500);
+    try {
+      if (id === "gemini") {
+        const res2 = await runDocumentSummary({ ...params, timeoutMs });
+        markSuccess("gemini", res2.model, Date.now() - tStart);
+        return { ...res2, provider: "gemini", providerLabel: PROVIDER_LABELS.gemini };
+      }
+      const res = id === "groq" ? await callGroq({ systemInstruction, userPrompt, evidence: [], timeoutMs }) : await callOpenRouter({ systemInstruction, userPrompt, evidence: [], timeoutMs });
+      markSuccess(id, res.model, Date.now() - tStart);
+      return {
+        summary: res.answer,
+        model: res.model,
+        provider: id,
+        providerLabel: PROVIDER_LABELS[id],
+        style: params.style ?? "executive",
+        language: params.language ?? "en"
+      };
+    } catch (err) {
+      const cls = classifyProviderError(err);
+      markFailure(id, cls);
+      errors.push(`${PROVIDER_LABELS[id]}: ${cls.summary}`);
+    }
+  }
+  const finalErr = new Error(`Document summarization is temporarily unavailable (${errors.join("; ")}).`);
+  finalErr.status = errors.some((e) => e.includes("429") || e.toLowerCase().includes("quota")) ? 429 : 503;
+  throw finalErr;
+}
+
+// server/lib/liveToken.ts
+import { GoogleGenAI as GoogleGenAI2, Modality } from "@google/genai";
+var LIVE_MODEL = "gemini-4-live";
+var LIVE_WS_ENDPOINT = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+var LIVE_VOICES = [
+  { id: "Zephyr", label: "Zephyr", description: "Bright & natural" },
+  { id: "Puck", label: "Puck", description: "Upbeat & friendly" },
+  { id: "Kore", label: "Kore", description: "Clear & calm" },
+  { id: "Charon", label: "Charon", description: "Deep & informative" },
+  { id: "Fenrir", label: "Fenrir", description: "Warm & expressive" }
+];
+var ALLOWED_VOICES = new Set(LIVE_VOICES.map((v) => v.id));
+var LANG_NAMES3 = {
+  en: "English",
+  bn: "Bengali (\u09AC\u09BE\u0982\u09B2\u09BE)",
+  ar: "Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629)",
+  hi: "Hindi (\u0939\u093F\u0928\u094D\u0926\u0940)",
+  ur: "Urdu (\u0627\u0631\u062F\u0648)"
+};
+var cachedTokenClient = null;
+function getLiveTokenClient() {
+  if (!isGeminiConfigured()) {
+    throw new Error("GEMINI_API_KEY is not configured on the server.");
+  }
+  if (!cachedTokenClient) {
+    cachedTokenClient = new GoogleGenAI2({
+      apiKey: process.env.GEMINI_API_KEY,
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: { "User-Agent": "aistudio-build" },
+        timeout: 8e3
+      }
+    });
+  }
+  return cachedTokenClient;
+}
+function buildLiveSystemInstruction(language) {
+  const langName = LANG_NAMES3[language] ?? "English";
+  return [
+    "You are Iqraful Live, the real-time voice assistant for Iqraful Global AI Search.",
+    `Respond naturally in spoken ${langName} unless the user asks you to switch languages.`,
+    "Keep answers conversational, clear, concise, and helpful for voice listening\u2014avoid long markdown tables, raw URLs, or noisy formatting.",
+    "Never invent facts, statistics, or citations; if you are unsure about live real-time data, say so clearly."
+  ].join(" ");
+}
+async function mintLiveVoiceToken(params) {
+  const voiceName = params.voiceName && ALLOWED_VOICES.has(params.voiceName) ? params.voiceName : "Zephyr";
+  const language = params.language && Object.prototype.hasOwnProperty.call(LANG_NAMES3, params.language) ? params.language : "en";
+  const client = getLiveTokenClient();
+  const expireTime = new Date(Date.now() + 10 * 6e4).toISOString();
+  const newSessionExpireTime = new Date(Date.now() + 6e4).toISOString();
+  const authToken = await client.authTokens.create({
+    config: {
+      uses: 1,
+      expireTime,
+      newSessionExpireTime,
+      liveConnectConstraints: {
+        model: LIVE_MODEL,
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName }
+            }
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          systemInstruction: buildLiveSystemInstruction(language)
+        }
+      },
+      httpOptions: { apiVersion: "v1beta" }
+    }
+  });
+  if (!authToken?.name) {
+    throw new Error("Upstream did not return a valid ephemeral Live Voice token.");
+  }
+  return {
+    token: authToken.name,
+    wsEndpoint: LIVE_WS_ENDPOINT,
+    model: LIVE_MODEL,
+    voiceName,
+    language,
+    expiresAt: expireTime
   };
 }
 
@@ -2529,7 +3412,7 @@ async function fetchTextWithTimeout(url, timeoutMs = 8e3) {
 function stripTags(input) {
   return input.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n))).replace(/\s+/g, " ").trim();
 }
-function domainOf(urlStr) {
+function domainOf2(urlStr) {
   try {
     return new URL(urlStr).hostname.replace(/^www\./, "");
   } catch {
@@ -2538,9 +3421,11 @@ function domainOf(urlStr) {
 }
 function getProvidersStatus() {
   return {
-    gemini: { configured: isGeminiConfigured(), envVar: "GEMINI_API_KEY", role: "AI Search, Grounding, Vision" },
+    gemini: { configured: isGeminiConfigured(), envVar: "GEMINI_API_KEY", role: "Primary AI Search, Grounding, Vision & Live Voice" },
+    groq: { configured: Boolean(process.env.GROQ_API_KEY?.trim()), envVar: "GROQ_API_KEY", role: "Fallback AI Synthesis (Dynamic Model)" },
+    openrouter: { configured: Boolean(process.env.OPENROUTER_API_KEY?.trim()), envVar: "OPENROUTER_API_KEY", role: "Fallback AI Synthesis (Free Router)" },
     brave: { configured: Boolean(process.env.BRAVE_SEARCH_API_KEY?.trim()), envVar: "BRAVE_SEARCH_API_KEY", role: "Web Search Upgrade" },
-    tavily: { configured: Boolean(process.env.TAVILY_API_KEY?.trim()), envVar: "TAVILY_API_KEY", role: "AI Research Search Upgrade" },
+    tavily: { configured: Boolean(process.env.TAVILY_API_KEY?.trim()), envVar: "TAVILY_API_KEY", role: "Web Evidence Retrieval Upgrade" },
     unsplash: { configured: Boolean(process.env.UNSPLASH_ACCESS_KEY?.trim()), envVar: "UNSPLASH_ACCESS_KEY", role: "Image Search Upgrade" },
     pixabay: { configured: Boolean(process.env.PIXABAY_API_KEY?.trim()), envVar: "PIXABAY_API_KEY", role: "Image Search Upgrade" },
     youtube: { configured: Boolean(process.env.YOUTUBE_API_KEY?.trim()), envVar: "YOUTUBE_API_KEY", role: "YouTube Data API v3" },
@@ -2615,7 +3500,7 @@ async function searchWeb(params) {
           pushUnique({
             title: stripTags(r.title),
             url: r.url,
-            domain: domainOf(r.url),
+            domain: domainOf2(r.url),
             snippet: stripTags(r.description ?? ""),
             publishedAt: r.age,
             source: "Brave Search"
@@ -2645,7 +3530,7 @@ async function searchWeb(params) {
           pushUnique({
             title: stripTags(r.title),
             url: r.url,
-            domain: domainOf(r.url),
+            domain: domainOf2(r.url),
             snippet: stripTags(r.content ?? ""),
             publishedAt: r.published_date,
             source: "Tavily"
@@ -2706,7 +3591,7 @@ async function searchWeb(params) {
           pushUnique({
             title: ddg.Heading || rawQuery,
             url: ddg.AbstractURL,
-            domain: domainOf(ddg.AbstractURL),
+            domain: domainOf2(ddg.AbstractURL),
             snippet: stripTags(ddg.AbstractText),
             source: "DuckDuckGo Instant Answer"
           });
@@ -2717,7 +3602,7 @@ async function searchWeb(params) {
             pushUnique({
               title: stripTags(topic.Text).split(" - ")[0].slice(0, 100),
               url: topic.FirstURL,
-              domain: domainOf(topic.FirstURL),
+              domain: domainOf2(topic.FirstURL),
               snippet: stripTags(topic.Text),
               source: "DuckDuckGo"
             });
@@ -2958,9 +3843,9 @@ async function searchNews(params) {
           pushUnique({
             title: stripTags(a.title),
             url: a.url,
-            publisher: a.domain || domainOf(a.url),
+            publisher: a.domain || domainOf2(a.url),
             publishedAt: date,
-            snippet: `Published by ${a.domain || domainOf(a.url)}. Click to read the original article.`,
+            snippet: `Published by ${a.domain || domainOf2(a.url)}. Click to read the original article.`,
             imageUrl: a.socialimage && isSafeHttpUrl(a.socialimage) ? a.socialimage : void 0,
             topic,
             provider: "GDELT Global News"
@@ -3203,10 +4088,10 @@ async function searchShopping(query, language = "en") {
         products.push({
           title: item.title,
           url,
-          merchant: item.source || domainOf(url),
+          merchant: item.source || domainOf2(url),
           price: item.price,
           imageUrl: item.thumbnail && isSafeHttpUrl(item.thumbnail) ? item.thumbnail : void 0,
-          description: `Sold by ${item.source || domainOf(url)}.`,
+          description: `Sold by ${item.source || domainOf2(url)}.`,
           provider: "SerpAPI Shopping"
         });
       }
@@ -3294,6 +4179,7 @@ function createApp() {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Vary", "Authorization");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
     next();
   });
   app2.use(express2.json({ limit: "6mb" }));
@@ -3331,15 +4217,63 @@ function createApp() {
   }
   app2.get("/api/health", (_req, res) => {
     const geminiHealth = getGeminiHealthStatus();
+    const aiHealth = getAiProvidersHealth();
+    const geminiEntry = aiHealth.providers.find((p) => p.id === "gemini");
+    const effectiveGeminiStatus = geminiEntry?.status === "quota_exhausted" || geminiEntry?.status === "rate_limited" ? "quota_limited" : geminiEntry?.status === "auth_error" || geminiEntry?.status === "unavailable" ? geminiEntry.status : geminiHealth.status;
     res.json({
       ok: true,
       name: "Iqraful Global AI Search Engine",
       supabaseConfigured: isSupabaseConfigured(),
       geminiConfigured: isGeminiConfigured(),
-      geminiStatus: geminiHealth.status,
-      geminiMessage: geminiHealth.message,
+      geminiStatus: effectiveGeminiStatus,
+      geminiGenerationVerified: Boolean(geminiEntry?.generationVerified),
+      geminiMessage: geminiEntry?.lastError || geminiHealth.message,
+      ai: aiHealth,
       providers: getProvidersStatus()
     });
+  });
+  app2.get("/api/ai/status", (_req, res) => {
+    res.json({
+      ok: true,
+      ...getAiProvidersHealth()
+    });
+  });
+  app2.get("/api/live/status", (_req, res) => {
+    const geminiHealth = getGeminiHealthStatus();
+    res.json({
+      ok: true,
+      model: LIVE_MODEL,
+      transport: "ephemeral_direct_websocket",
+      serverlessCompatible: true,
+      configured: isGeminiConfigured(),
+      status: geminiHealth.status,
+      voices: LIVE_VOICES
+    });
+  });
+  const liveTokenSchema = z2.object({
+    voiceName: z2.string().max(40).optional(),
+    language: z2.enum(["en", "bn", "ar", "hi", "ur"]).default("en")
+  });
+  app2.post("/api/live/token", rateLimit(12, 6e4), async (req, res) => {
+    const parsed = liveTokenSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid Live Voice configuration request." });
+    }
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({
+        error: "Live Voice requires GEMINI_API_KEY configured on the server."
+      });
+    }
+    try {
+      const issued = await mintLiveVoiceToken(parsed.data);
+      return res.json({
+        ok: true,
+        ...issued
+      });
+    } catch (err) {
+      const mapped = handleGeminiError(err);
+      return res.status(mapped.status).json({ error: mapped.message });
+    }
   });
   app2.use("/api/chat", rateLimit(180, 6e4), createAnonChatRouter());
   app2.get("/api/trending", rateLimit(40, 6e4), async (_req, res) => {
@@ -3524,17 +4458,23 @@ function createApp() {
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid AI search request." });
     }
-    if (!isGeminiConfigured()) {
+    if (!isAnyAiProviderConfigured()) {
       return res.status(503).json({
-        error: "AI Search requires GEMINI_API_KEY configured on the server."
+        error: "AI Search requires GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY configured on the server."
       });
     }
     if (parsed.data.targetUrl && !isSafeHttpUrl(parsed.data.targetUrl)) {
       return res.status(400).json({ error: "Invalid target URL protocol." });
     }
     try {
-      const result = await runAiSearch(parsed.data);
-      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/search", provider: "Gemini", durationMs: Date.now() - start, ok: true });
+      const result = await runMultiProviderAiSearch(parsed.data);
+      recordTelemetry({
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        route: "/api/ai/search",
+        provider: `${result.providerLabel} (${result.model})`,
+        durationMs: Date.now() - start,
+        ok: true
+      });
       let savedConversationId = parsed.data.conversationId;
       const user = await resolveUserFromToken(req.headers.authorization);
       if (user && user.id !== "admin-console") {
@@ -3542,7 +4482,7 @@ function createApp() {
           query: parsed.data.query.slice(0, 300),
           category: "ai",
           language: parsed.data.language,
-          provider: result.model
+          provider: `${result.providerLabel}:${result.model}`
         });
         savedConversationId = await saveAiConversation(user.id, {
           conversationId: parsed.data.conversationId,
@@ -3557,9 +4497,11 @@ function createApp() {
       }
       res.json({ ...result, conversationId: savedConversationId });
     } catch (err) {
-      const mapped = handleGeminiError(err);
-      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/search", provider: "Gemini", durationMs: Date.now() - start, ok: false, error: mapped.message });
-      res.status(mapped.status).json({ error: mapped.message });
+      const e = err;
+      const status = typeof e.status === "number" ? e.status : 503;
+      const message = e.message || "AI Search is temporarily unavailable. Please try again.";
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/search", provider: "AI Router", durationMs: Date.now() - start, ok: false, error: message });
+      res.status(status).json({ error: message, attemptedProviders: e.attemptedProviders });
     }
   });
   const visionSchema = z2.object({
@@ -3627,20 +4569,22 @@ function createApp() {
     if (!parsed.success) {
       return res.status(400).json({ error: "Please provide at least a short excerpt of extracted document text to summarize." });
     }
-    if (!isGeminiConfigured()) {
-      return res.status(503).json({ error: "Document summarization requires GEMINI_API_KEY configured on the server." });
+    if (!isAnyAiProviderConfigured()) {
+      return res.status(503).json({ error: "Document summarization requires an AI provider key configured on the server." });
     }
     if (parsed.data.sourceUrl && !isSafeHttpUrl(parsed.data.sourceUrl)) {
       return res.status(400).json({ error: "Invalid source URL." });
     }
     try {
-      const result = await runDocumentSummary(parsed.data);
-      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/summarize-document", provider: "Gemini Summary", durationMs: Date.now() - start, ok: true });
+      const result = await runMultiProviderDocumentSummary(parsed.data);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/summarize-document", provider: `${result.providerLabel} Summary`, durationMs: Date.now() - start, ok: true });
       return res.json(result);
     } catch (err) {
-      const mapped = handleGeminiError(err);
-      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/summarize-document", provider: "Gemini Summary", durationMs: Date.now() - start, ok: false, error: mapped.message });
-      return res.status(mapped.status).json({ error: mapped.message });
+      const e = err;
+      const status = typeof e.status === "number" ? e.status : 503;
+      const message = e.message || "Document summarization is temporarily unavailable.";
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/summarize-document", provider: "AI Summary Router", durationMs: Date.now() - start, ok: false, error: message });
+      return res.status(status).json({ error: message });
     }
   });
   const feedbackSchema = z2.object({

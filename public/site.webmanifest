@@ -1,0 +1,22 @@
+{
+  "name": "Iqraful — Global AI Search Engine",
+  "short_name": "Iqraful",
+  "description": "Search beyond boundaries with Iqraful AI Search Engine. Explore live web, AI answers, images, videos, news, academic papers, books, PDFs, maps, and shopping.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#e8f0ff",
+  "theme_color": "#1e56f5",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/aistudio/Iqraful_AI_Search_Universe_32d70567.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

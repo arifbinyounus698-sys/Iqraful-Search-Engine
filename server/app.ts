@@ -68,11 +68,12 @@ export function createApp() {
     next();
   });
 
-  // Never allow CDNs/proxies (e.g., Cloudflare) to cache dynamic or authenticated API responses
+  // Never allow CDNs/proxies or search crawlers to cache or index dynamic/authenticated API responses
   app.use("/api", (_req, res, next) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Vary", "Authorization");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
     next();
   });
 

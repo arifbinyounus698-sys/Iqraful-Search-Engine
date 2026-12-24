@@ -15,7 +15,7 @@
       "destination": "/api/index.js"
     },
     {
-      "source": "/((?!api/|assets/|src/).*)",
+      "source": "/((?!api/|assets/|src/|robots\\.txt|sitemap\\.xml|favicon\\.svg|site\\.webmanifest|google[a-z0-9]+\\.html).*)",
       "destination": "/index.html"
     }
   ],
@@ -25,7 +25,26 @@
       "headers": [
         { "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate, private" },
         { "key": "Pragma", "value": "no-cache" },
-        { "key": "Vary", "value": "Authorization" }
+        { "key": "Vary", "value": "Authorization" },
+        { "key": "X-Robots-Tag", "value": "noindex, nofollow" }
+      ]
+    },
+    {
+      "source": "/(dashboard|admin|chat)(.*)",
+      "headers": [
+        { "key": "X-Robots-Tag", "value": "noindex, nofollow" }
+      ]
+    },
+    {
+      "source": "/search(.*)",
+      "headers": [
+        { "key": "X-Robots-Tag", "value": "noindex, follow" }
+      ]
+    },
+    {
+      "source": "/(robots\\.txt|sitemap\\.xml)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=3600" }
       ]
     },
     {
