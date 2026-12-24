@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   ArrowRight,
+  AudioLines,
   BookOpen,
   Bot,
   Calculator,
@@ -33,6 +34,7 @@ interface HomeSectionsProps {
   onOpenTools: () => void;
   onOpenVisualSearch: (tab: "upload" | "camera") => void;
   onTriggerVoiceSearch: () => void;
+  onOpenLiveVoice: () => void;
   onOpenCalculator: () => void;
   onToggleTheme: () => void;
 }
@@ -72,6 +74,7 @@ export function HomeSections({
   onOpenTools,
   onOpenVisualSearch,
   onTriggerVoiceSearch,
+  onOpenLiveVoice,
   onOpenCalculator,
   onToggleTheme,
 }: HomeSectionsProps) {
@@ -163,20 +166,31 @@ export function HomeSections({
                 {t.sections.assistantTitle}
               </h2>
             </div>
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-white/25 px-2.5 py-0.5 text-[11px] font-semibold text-white shrink-0">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  geminiStatus === "online" ? "bg-emerald-300" : "bg-amber-300"
-                }`}
-              />
-              <span>
-                {geminiStatus === "online"
-                  ? "Online"
-                  : geminiStatus === "quota_limited"
-                    ? "Quota Limit"
-                    : "Key Needed"}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={onOpenLiveVoice}
+                className="inline-flex items-center gap-1 rounded-full bg-white/95 px-2.5 py-0.5 text-[11px] font-bold text-[#0e329f] hover:bg-white shadow-sm transition-colors cursor-pointer"
+                title="Start real-time voice conversation (gemini-4-live)"
+              >
+                <AudioLines className="h-3.5 w-3.5 text-fuchsia-600" />
+                <span>Live Voice</span>
+              </button>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-white/25 px-2.5 py-0.5 text-[11px] font-semibold text-white shrink-0">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    geminiStatus === "online" ? "bg-emerald-300" : "bg-amber-300"
+                  }`}
+                />
+                <span>
+                  {geminiStatus === "online"
+                    ? "Online"
+                    : geminiStatus === "quota_limited"
+                      ? "Quota Limit"
+                      : "Key Needed"}
+                </span>
               </span>
-            </span>
+            </div>
           </div>
 
           <div className="p-4 flex-1 flex flex-col justify-between gap-3.5">

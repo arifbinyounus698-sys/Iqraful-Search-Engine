@@ -10,6 +10,7 @@ import { Footer } from "./components/Footer";
 import { Header } from "./components/Header";
 import { HeroSection } from "./components/HeroSection";
 import { HomeSections } from "./components/HomeSections";
+import { LiveVoiceModal } from "./components/LiveVoiceModal";
 import { ResultsView } from "./components/ResultsView";
 import { apiFetch, setAuthToken } from "./lib/api";
 import { BRAND_META } from "./lib/brand";
@@ -66,6 +67,7 @@ export default function App() {
   const [geminiStatus, setGeminiStatus] = useState<"online" | "quota_limited" | "unconfigured">("online");
   const [toast, setToast] = useState<string | null>(null);
   const [calculatorOpen, setCalculatorOpen] = useState(false);
+  const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
   const [infoModal, setInfoModal] = useState<InfoSection | null>(null);
   const [visualTrigger, setVisualTrigger] = useState<{ tab: "upload" | "camera"; nonce: number } | null>(null);
   const [voiceNonce, setVoiceNonce] = useState(0);
@@ -223,6 +225,7 @@ export default function App() {
               onOpenTools={() => handleNavigate("tools")}
               onOpenVisualSearch={(tab) => setVisualTrigger({ tab, nonce: Date.now() })}
               onTriggerVoiceSearch={() => setVoiceNonce((n) => n + 1)}
+              onOpenLiveVoice={() => setLiveVoiceOpen(true)}
               onOpenCalculator={() => setCalculatorOpen(true)}
               onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             />
@@ -246,6 +249,7 @@ export default function App() {
             onRequireAuth={() => setAuthModal("login")}
             onBookmark={(item) => void handleBookmark(item)}
             onSaveSearch={(label, q, cat) => void handleSaveSearch(label, q, cat)}
+            onOpenLiveVoice={() => setLiveVoiceOpen(true)}
           />
         )}
 
@@ -301,6 +305,13 @@ export default function App() {
       )}
 
       {calculatorOpen && <CalculatorModal onClose={() => setCalculatorOpen(false)} />}
+
+      {liveVoiceOpen && (
+        <LiveVoiceModal
+          language={language}
+          onClose={() => setLiveVoiceOpen(false)}
+        />
+      )}
 
       {infoModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm" role="dialog" aria-modal="true">

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  AudioLines,
   Bookmark,
   ExternalLink,
   Loader2,
@@ -21,6 +22,7 @@ interface AiSearchPanelProps {
   user: UserProfile | null;
   onRequireAuth: () => void;
   onBookmark: (item: { title: string; url: string; snippet?: string; category?: string; sourceName?: string }) => void;
+  onOpenLiveVoice?: () => void;
 }
 
 interface TurnMessage {
@@ -47,6 +49,7 @@ export function AiSearchPanel({
   user,
   onRequireAuth,
   onBookmark,
+  onOpenLiveVoice,
 }: AiSearchPanelProps) {
   const [mode, setMode] = useState<AiMode>(initialMode);
   const [messages, setMessages] = useState<TurnMessage[]>([]);
@@ -163,14 +166,26 @@ export function AiSearchPanel({
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowUrlField((v) => !v)}
-          className="iq-card flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-bold text-[#0e329f] dark:text-cyan-200 hover:brightness-105 whitespace-nowrap"
-        >
-          <LinkIcon className="h-3.5 w-3.5 text-blue-600 dark:text-cyan-400" />
-          <span>{showUrlField ? "Hide URL Context" : "Analyze Source URL"}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {onOpenLiveVoice && (
+            <button
+              type="button"
+              onClick={onOpenLiveVoice}
+              className="iq-ai-btn flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-bold text-white shadow-sm hover:brightness-110 whitespace-nowrap"
+            >
+              <AudioLines className="h-3.5 w-3.5" />
+              <span>Live Voice</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowUrlField((v) => !v)}
+            className="iq-card flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-bold text-[#0e329f] dark:text-cyan-200 hover:brightness-105 whitespace-nowrap"
+          >
+            <LinkIcon className="h-3.5 w-3.5 text-blue-600 dark:text-cyan-400" />
+            <span>{showUrlField ? "Hide URL Context" : "Analyze Source URL"}</span>
+          </button>
+        </div>
       </div>
 
       {showUrlField && (

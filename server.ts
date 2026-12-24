@@ -4,13 +4,14 @@ import express from "express";
 import path from "path";
 import fs from "fs";
 import { createApp } from "./server/app.ts";
+import { attachGeminiLiveServer } from "./server/lib/liveVoice.ts";
 
 const app = createApp();
 
 // ---------------------------------------------------------------------------
 // Frontend Hosting (Vite dev middleware or built dist/)
-// Anonymous Global Chat now uses Supabase Realtime Broadcast + /api/chat/*
-// serverless routes so it runs identically locally, on Cloud Run, and on Vercel.
+// Anonymous Global Chat uses Supabase Realtime Broadcast + /api/chat/* serverless routes.
+// Gemini Live API voice conversations stream over /ws/live when running the Node server.
 // ---------------------------------------------------------------------------
 async function startServer() {
   const port = Number(process.env.PORT ?? 3000);
@@ -37,6 +38,7 @@ async function startServer() {
   }
 
   const httpServer = http.createServer(app);
+  attachGeminiLiveServer(httpServer);
   httpServer.listen(port, "0.0.0.0", () => {
     console.log(`Iqraful server running on http://localhost:${port}`);
   });

@@ -53,6 +53,7 @@ interface ResultsViewProps {
   onRequireAuth: () => void;
   onBookmark: (item: { title: string; url: string; snippet?: string; category?: string; sourceName?: string }) => void;
   onSaveSearch: (label: string, query: string, category: SearchCategory) => void;
+  onOpenLiveVoice?: () => void;
 }
 
 const TABS: Array<{ id: SearchCategory; icon: typeof Globe; color: string }> = [
@@ -83,6 +84,7 @@ export function ResultsView({
   onRequireAuth,
   onBookmark,
   onSaveSearch,
+  onOpenLiveVoice,
 }: ResultsViewProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -368,6 +370,7 @@ export function ResultsView({
           user={user}
           onRequireAuth={onRequireAuth}
           onBookmark={onBookmark}
+          onOpenLiveVoice={onOpenLiveVoice}
         />
       )}
 

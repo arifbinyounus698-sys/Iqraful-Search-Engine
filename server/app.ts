@@ -125,6 +125,22 @@ export function createApp() {
     });
   });
 
+  // Safe status endpoint for Gemini Live API (gemini-4-live) voice conversations
+  app.get("/api/live/status", (_req, res) => {
+    res.json({
+      ok: true,
+      model: "gemini-4-live",
+      configured: isGeminiConfigured(),
+      voices: [
+        { id: "Zephyr", label: "Zephyr", description: "Bright & natural" },
+        { id: "Puck", label: "Puck", description: "Upbeat & friendly" },
+        { id: "Kore", label: "Kore", description: "Clear & calm" },
+        { id: "Charon", label: "Charon", description: "Deep & informative" },
+        { id: "Fenrir", label: "Fenrir", description: "Warm & expressive" },
+      ],
+    });
+  });
+
   // Serverless-ready Anonymous Global Chat endpoints (Supabase Realtime + Atomic RPC)
   app.use("/api/chat", rateLimit(180, 60_000), createAnonChatRouter());
 
