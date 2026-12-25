@@ -18,7 +18,6 @@ import crypto2 from "crypto";
 
 // server/lib/store.ts
 import crypto from "crypto";
-import { createClient } from "@supabase/supabase-js";
 var TOKEN_SECRET = process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16 ? process.env.SESSION_SECRET : process.env.CHAT_SESSION_SECRET && process.env.CHAT_SESSION_SECRET.length >= 16 ? process.env.CHAT_SESSION_SECRET : crypto.randomBytes(32).toString("hex");
 function isSupabaseConfigured() {
   return Boolean(
@@ -27,9 +26,10 @@ function isSupabaseConfigured() {
 }
 var supabaseAdminClient = null;
 var supabaseAnonClient = null;
-function getSupabaseAdmin() {
+async function getSupabaseAdmin() {
   if (!isSupabaseConfigured()) return null;
   if (!supabaseAdminClient) {
+    const { createClient } = await import("@supabase/supabase-js");
     supabaseAdminClient = createClient(
       process.env.SUPABASE_URL.trim(),
       process.env.SUPABASE_SERVICE_ROLE_KEY.trim(),
@@ -38,9 +38,10 @@ function getSupabaseAdmin() {
   }
   return supabaseAdminClient;
 }
-function getSupabaseAnon() {
+async function getSupabaseAnon() {
   if (!isSupabaseConfigured()) return null;
   if (!supabaseAnonClient) {
+    const { createClient } = await import("@supabase/supabase-js");
     supabaseAnonClient = createClient(
       process.env.SUPABASE_URL.trim(),
       process.env.SUPABASE_ANON_KEY.trim(),
@@ -172,7 +173,7 @@ async function registerUser(params) {
   const email = params.email.trim().toLowerCase();
   const displayName = params.displayName.trim() || email.split("@")[0];
   if (isSupabaseConfigured()) {
-    const anon = getSupabaseAnon();
+    const anon = await getSupabaseAnon();
     const { data, error } = await anon.auth.signUp({
       email,
       password: params.password,
@@ -223,7 +224,7 @@ async function registerUser(params) {
 async function loginUser(params) {
   const email = params.email.trim().toLowerCase();
   if (isSupabaseConfigured()) {
-    const anon = getSupabaseAnon();
+    const anon = await getSupabaseAnon();
     const { data, error } = await anon.auth.signInWithPassword({
       email,
       password: params.password
@@ -231,7 +232,7 @@ async function loginUser(params) {
     if (error || !data.user || !data.session) {
       throw new Error(error?.message || "Invalid email or password.");
     }
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const { data: profile } = await admin.from("profiles").select("display_name, role, preferred_language, created_at").eq("id", data.user.id).maybeSingle();
     return {
       user: {
@@ -258,7 +259,7 @@ async function loginUser(params) {
 async function requestPasswordReset(emailRaw, redirectTo) {
   const email = emailRaw.trim().toLowerCase();
   if (isSupabaseConfigured()) {
-    const anon = getSupabaseAnon();
+    const anon = await getSupabaseAnon();
     const { error } = await anon.auth.resetPasswordForEmail(
       email,
       redirectTo ? { redirectTo } : void 0
@@ -285,7 +286,7 @@ async function resolveUserFromToken(authHeader) {
   if (isSupabaseConfigured()) {
     const cached = getCachedUserForToken(token);
     if (cached) return cached;
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const { data, error } = await admin.auth.getUser(token);
     if (error || !data.user) return null;
     const { data: profile } = await admin.from("profiles").select("display_name, role, preferred_language, created_at").eq("id", data.user.id).maybeSingle();
@@ -334,7 +335,7 @@ function revokeBearerToken(authHeader) {
 }
 async function addSearchHistory(userId, item) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     await admin.from("search_history").insert({
       user_id: userId,
       query: item.query.slice(0, 500),
@@ -358,7 +359,7 @@ async function addSearchHistory(userId, item) {
 }
 async function getUserDashboardData(userId) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const [history, saved, bookmarks, conversations, prefs] = await Promise.all([
       admin.from("search_history").select("id, user_id, query, category, language, provider, created_at").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
       admin.from("saved_searches").select("id, user_id, label, query, category, created_at").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
@@ -441,7 +442,7 @@ async function getUserDashboardData(userId) {
 }
 async function addSavedSearch(userId, item) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const { data, error } = await admin.from("saved_searches").insert({ user_id: userId, label: item.label, query: item.query, category: item.category }).select("id, user_id, label, query, category, created_at").single();
     if (error) throw new Error(error.message);
     return { id: data.id, userId: data.user_id, label: data.label, query: data.query, category: data.category, createdAt: data.created_at };
@@ -461,7 +462,7 @@ async function addSavedSearch(userId, item) {
 }
 async function deleteSavedSearch(userId, id) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     await admin.from("saved_searches").delete().eq("id", id).eq("user_id", userId);
     return;
   }
@@ -469,7 +470,7 @@ async function deleteSavedSearch(userId, id) {
 }
 async function addBookmark(userId, item) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const { data, error } = await admin.from("bookmarks").upsert(
       {
         user_id: userId,
@@ -512,7 +513,7 @@ async function addBookmark(userId, item) {
 }
 async function deleteBookmark(userId, id) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     await admin.from("bookmarks").delete().eq("id", id).eq("user_id", userId);
     return;
   }
@@ -520,7 +521,7 @@ async function deleteBookmark(userId, id) {
 }
 async function clearSearchHistory(userId) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     await admin.from("search_history").delete().eq("user_id", userId);
     return;
   }
@@ -528,7 +529,7 @@ async function clearSearchHistory(userId) {
 }
 async function saveAiConversation(userId, payload) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     let convId = payload.conversationId;
     if (convId) {
       const { data: existing } = await admin.from("ai_conversations").select("id").eq("id", convId).eq("user_id", userId).maybeSingle();
@@ -586,7 +587,7 @@ async function saveAiConversation(userId, payload) {
 }
 async function updateUserPreferences(userId, prefs, displayName) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     await admin.from("user_preferences").upsert({
       user_id: userId,
       theme: prefs.theme ?? "dark",
@@ -616,7 +617,7 @@ async function updateUserPreferences(userId, prefs, displayName) {
 }
 async function addFeedback(item) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const { data, error } = await admin.from("search_feedback").insert({
       user_id: item.userId ?? null,
       query: item.query.slice(0, 500),
@@ -647,7 +648,7 @@ async function getAdminOverview() {
   let supabaseSchemaReady = isSupabaseConfigured() ? false : null;
   let supabaseSchemaError;
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const [profilesRes, usersRes, feedbackRes] = await Promise.all([
       admin.from("profiles").select("id", { count: "exact", head: true }),
       admin.from("profiles").select("id, email, display_name, role, preferred_language, created_at").order("created_at", { ascending: false }).limit(50),
@@ -700,7 +701,7 @@ async function getAdminOverview() {
 }
 async function updateFeedbackStatus(id, status) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     await admin.from("search_feedback").update({ status }).eq("id", id);
     return;
   }
@@ -849,6 +850,9 @@ function getAbuseState(sessionId) {
 function sanitizeMessageText(raw) {
   return raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim().slice(0, 1e3);
 }
+function checkChatMessageSafety(sessionId, text) {
+  return checkMessageSafety(sessionId, text);
+}
 function checkMessageSafety(sessionId, text) {
   const state = getAbuseState(sessionId);
   const now = Date.now();
@@ -949,7 +953,7 @@ async function checkSupabaseChatCapabilities(force = false) {
     cachedCaps = { value: val2, expiresAt: Date.now() + 3e4 };
     return val2;
   }
-  const admin = getSupabaseAdmin();
+  const admin = await getSupabaseAdmin();
   const tableNames = Object.keys(emptyTables);
   const tableChecks = await Promise.all(
     tableNames.map(async (name) => {
@@ -1028,7 +1032,7 @@ async function maybeCleanupExpiredSupabase() {
   if (now - lastCleanupAt < 25e3) return;
   lastCleanupAt = now;
   try {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     if (admin) await admin.rpc("cleanup_expired_anonymous_chat");
   } catch {
   }
@@ -1108,7 +1112,7 @@ async function getLiveStats() {
     }
     liveStatsInFlight = (async () => {
       try {
-        const admin = getSupabaseAdmin();
+        const admin = await getSupabaseAdmin();
         const activeCutoff = new Date(Date.now() - HEARTBEAT_ACTIVE_MS).toISOString();
         const [onlineRes, waitingRes, roomsRes] = await Promise.all([
           admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).gt("last_heartbeat", activeCutoff).neq("status", "ended"),
@@ -1167,7 +1171,7 @@ async function initOrResumeSession(params) {
   const verifiedSid = verifySessionToken(params.sessionToken);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
     void maybeCleanupExpiredSupabase();
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     if (verifiedSid) {
       const { data: existing } = await admin.from("anon_chat_sessions").select("id, alias, country_code, country_label, preferred_language, status, current_room_id, inbox_channel").eq("id", verifiedSid).maybeSingle();
       if (existing && existing.status !== "ended") {
@@ -1299,8 +1303,8 @@ async function initOrResumeSession(params) {
 async function syncSessionState(sessionId, preloadedSession) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
-    const session2 = preloadedSession ? preloadedSession : (await admin.from("anon_chat_sessions").select("id, status, current_room_id").eq("id", sessionId).maybeSingle()).data;
+    const admin = await getSupabaseAdmin();
+    const session2 = preloadedSession ? preloadedSession : (await admin.from("anon_chat_sessions").select("id, status, current_room_id, queued_at").eq("id", sessionId).maybeSingle()).data;
     if (!session2) {
       return {
         status: "ended",
@@ -1360,12 +1364,17 @@ async function syncSessionState(sessionId, preloadedSession) {
       };
     }
     await heartbeatPromise;
+    const queuedAtIso = session2.status === "waiting" ? session2.queued_at ?? null : null;
+    const secondsWaiting = queuedAtIso && Number.isFinite(Date.parse(queuedAtIso)) ? Math.max(0, Math.floor((Date.now() - Date.parse(queuedAtIso)) / 1e3)) : 0;
     return {
       status: session2.status,
       roomId: null,
       channelName: null,
       partner: null,
       messages: [],
+      queuedAt: queuedAtIso,
+      secondsWaiting,
+      aiFallbackAfterSec: 12,
       stats: await getLiveStats()
     };
   }
@@ -1410,12 +1419,17 @@ async function syncSessionState(sessionId, preloadedSession) {
     session.roomId = null;
     session.status = "idle";
   }
+  const localQueuedAtIso = session.status === "waiting" && session.queuedAt ? new Date(session.queuedAt).toISOString() : null;
+  const localSecondsWaiting = session.status === "waiting" && session.queuedAt ? Math.max(0, Math.floor((Date.now() - session.queuedAt) / 1e3)) : 0;
   return {
     status: session.status,
     roomId: null,
     channelName: null,
     partner: null,
     messages: [],
+    queuedAt: localQueuedAtIso,
+    secondsWaiting: localSecondsWaiting,
+    aiFallbackAfterSec: 12,
     stats: await getLiveStats()
   };
 }
@@ -1426,7 +1440,7 @@ async function joinQueueAtomic(sessionId, preferredLanguage) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
     void maybeCleanupExpiredSupabase();
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const { data: selfRow } = await admin.from("anon_chat_sessions").select("id, alias, country_code, country_label, preferred_language, inbox_channel").eq("id", sessionId).maybeSingle();
     if (!selfRow) {
       throw new Error("SESSION_EXPIRED:Your temporary chat session expired. Please start again.");
@@ -1445,12 +1459,18 @@ async function joinQueueAtomic(sessionId, preferredLanguage) {
     }
     const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
     if (!row || !row.matched || !row.room_id) {
+      const { data: qRow } = await admin.from("anon_chat_sessions").select("queued_at").eq("id", sessionId).maybeSingle();
+      const queuedAtIso = qRow?.queued_at ?? (/* @__PURE__ */ new Date()).toISOString();
+      const secondsWaiting = Number.isFinite(Date.parse(queuedAtIso)) ? Math.max(0, Math.floor((Date.now() - Date.parse(queuedAtIso)) / 1e3)) : 0;
       return {
         status: "waiting",
         roomId: null,
         channelName: null,
         partner: null,
         messages: [],
+        queuedAt: queuedAtIso,
+        secondsWaiting,
+        aiFallbackAfterSec: 12,
         stats: await getLiveStats()
       };
     }
@@ -1471,7 +1491,8 @@ async function joinQueueAtomic(sessionId, preferredLanguage) {
       alias: row.partner_alias,
       countryCode: row.partner_country_code,
       countryLabel: row.partner_country_label,
-      language: partnerLang
+      language: partnerLang,
+      partnerType: "human"
     };
     const selfPayload = {
       alias: selfRow.alias,
@@ -1516,12 +1537,16 @@ async function joinQueueAtomic(sessionId, preferredLanguage) {
     (c) => c.id !== self.id && c.status === "waiting" && !c.roomId && Date.now() - c.lastHeartbeat <= HEARTBEAT_ACTIVE_MS && c.clientHash !== self.clientHash && !isLocalBlocked(self.clientHash, c.clientHash) && (preferredLanguage === "any" || c.preferredLanguage === "any" || c.preferredLanguage === preferredLanguage)
   );
   if (candidates.length === 0) {
+    const queuedAtIso = new Date(self.queuedAt).toISOString();
     return {
       status: "waiting",
       roomId: null,
       channelName: null,
       partner: null,
       messages: [],
+      queuedAt: queuedAtIso,
+      secondsWaiting: Math.max(0, Math.floor((Date.now() - self.queuedAt) / 1e3)),
+      aiFallbackAfterSec: 12,
       stats: await getLiveStats()
     };
   }
@@ -1552,7 +1577,8 @@ async function joinQueueAtomic(sessionId, preferredLanguage) {
       alias: partner.alias,
       countryCode: partner.countryCode,
       countryLabel: partner.countryLabel,
-      language: partner.preferredLanguage
+      language: partner.preferredLanguage,
+      partnerType: "human"
     },
     messages: [],
     stats: await getLiveStats()
@@ -1561,7 +1587,7 @@ async function joinQueueAtomic(sessionId, preferredLanguage) {
 async function cancelQueue(sessionId) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     await admin.from("anon_chat_sessions").update({ status: "idle", queued_at: null, last_heartbeat: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", sessionId).eq("status", "waiting");
     return { ok: true, stats: await getLiveStats() };
   }
@@ -1582,7 +1608,7 @@ async function sendChatMessage(params) {
   const createdAt = (/* @__PURE__ */ new Date()).toISOString();
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const { data: session2 } = await admin.from("anon_chat_sessions").select("id, status, current_room_id").eq("id", params.sessionId).maybeSingle();
     if (!session2 || session2.status !== "matched" || !session2.current_room_id) {
       throw new Error("NOT_MATCHED:You are not connected to a partner right now.");
@@ -1645,7 +1671,7 @@ async function sendChatMessage(params) {
 async function broadcastTyping(sessionId, isTyping) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (!caps.supabaseSchemaReady || !isSupabaseConfigured()) return { ok: true };
-  const admin = getSupabaseAdmin();
+  const admin = await getSupabaseAdmin();
   const { data: session } = await admin.from("anon_chat_sessions").select("current_room_id, status").eq("id", sessionId).maybeSingle();
   if (!session || session.status !== "matched" || !session.current_room_id) return { ok: false };
   const { data: room } = await admin.from("anon_chat_rooms").select("id, channel_secret, session_a, session_b, status").eq("id", session.current_room_id).eq("status", "active").maybeSingle();
@@ -1661,7 +1687,7 @@ async function broadcastTyping(sessionId, isTyping) {
 async function endActiveRoom(sessionId, reason) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const { data: session2 } = await admin.from("anon_chat_sessions").select("id, current_room_id").eq("id", sessionId).maybeSingle();
     if (!session2 || !session2.current_room_id) {
       await admin.from("anon_chat_sessions").update({ status: reason === "left" ? "ended" : "idle", queued_at: null }).eq("id", sessionId);
@@ -1708,7 +1734,7 @@ async function endActiveRoom(sessionId, reason) {
 async function blockPartnerAndEnd(sessionId) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const { data: self2 } = await admin.from("anon_chat_sessions").select("client_hash").eq("id", sessionId).maybeSingle();
     const ended2 = await endActiveRoom(sessionId, "blocked");
     if (self2?.client_hash && ended2.partnerHash) {
@@ -1731,7 +1757,7 @@ async function reportPartner(params) {
   const caps = await checkSupabaseChatCapabilities(false);
   const cleanDetails = params.details.trim().slice(0, 500);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     const { data: self } = await admin.from("anon_chat_sessions").select("client_hash, current_room_id").eq("id", params.sessionId).maybeSingle();
     let reportedHash = "unknown";
     let roomId = self?.current_room_id ?? null;
@@ -1779,262 +1805,8 @@ function computeSenderTag(channelName, sessionId) {
   return crypto2.createHmac("sha256", secret).update(sessionId).digest("hex").slice(0, 16);
 }
 
-// server/lib/anonChatRoutes.ts
-var sessionBootBuckets = /* @__PURE__ */ new Map();
-function allowSessionBootstrap(ipHash) {
-  const now = Date.now();
-  const list = (sessionBootBuckets.get(ipHash) ?? []).filter((t) => now - t < 6e4);
-  if (list.length >= 40) return false;
-  list.push(now);
-  sessionBootBuckets.set(ipHash, list);
-  return true;
-}
-function readToken(req, bodyToken) {
-  const auth = req.headers.authorization;
-  if (auth && auth.startsWith("Bearer ")) return auth.slice(7).trim();
-  if (typeof bodyToken === "string" && bodyToken.length > 0) return bodyToken.trim();
-  return null;
-}
-function parseBodySafe(raw) {
-  if (raw && typeof raw === "object") return raw;
-  if (typeof raw === "string") {
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") return parsed;
-    } catch {
-      return {};
-    }
-  }
-  return {};
-}
-var langSchema = z.enum(["any", "en", "bn", "ar", "hi", "ur"]).default("any");
-function createAnonChatRouter() {
-  const router = express.Router();
-  router.use("/leave", express.text({ type: "text/plain", limit: "4kb" }));
-  router.get("/config", async (_req, res) => {
-    try {
-      const config = await getPublicChatConfig();
-      res.setHeader("Cache-Control", "no-store");
-      res.json(config);
-    } catch {
-      res.status(503).json({
-        realtimeEnabled: false,
-        supabaseUrl: null,
-        supabaseAnonKey: null,
-        transport: "server_http_sync",
-        backend: "server_memory_fallback",
-        supabaseConfigured: false,
-        supabaseSchemaReady: false,
-        realtimeBroadcastOk: false,
-        missingMigration: "002_anonymous_chat.sql"
-      });
-    }
-  });
-  router.get("/status", async (req, res) => {
-    try {
-      const probe = req.query.probe === "1";
-      const status = await getAnonChatStatus(probe);
-      res.setHeader("Cache-Control", "no-store");
-      res.json(status);
-    } catch {
-      res.status(503).json({
-        onlineCount: 0,
-        waitingCount: 0,
-        activeRooms: 0,
-        backend: "server_memory_fallback",
-        transport: "http_sync",
-        supabaseConfigured: false,
-        supabaseChatReady: false
-      });
-    }
-  });
-  const sessionSchema = z.object({
-    sessionToken: z.string().optional(),
-    deviceKey: z.string().min(8).max(120).optional(),
-    preferredLanguage: langSchema
-  });
-  router.post("/session", async (req, res) => {
-    const ipHash = extractIpHash(req);
-    if (!allowSessionBootstrap(ipHash)) {
-      return res.status(429).json({ error: "Too many chat sessions created. Please wait a minute." });
-    }
-    const parsed = sessionSchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      return res.status(400).json({ error: "Invalid session request." });
-    }
-    try {
-      const country = extractCountryFromReq(req);
-      const token = readToken(req, parsed.data.sessionToken);
-      const data = await initOrResumeSession({
-        sessionToken: token ?? void 0,
-        deviceKey: parsed.data.deviceKey,
-        preferredLanguage: parsed.data.preferredLanguage,
-        country
-      });
-      const senderTag = data.channelName ? computeSenderTag(data.channelName, data.sessionId) : "";
-      const { sessionId: _omit, ...clientSafe } = data;
-      return res.json({ ...clientSafe, senderTag });
-    } catch (err) {
-      return res.status(500).json({ error: err.message || "Unable to start chat session." });
-    }
-  });
-  router.get("/sync", async (req, res) => {
-    const sid = verifySessionToken(readToken(req));
-    if (!sid) return res.status(401).json({ error: "Chat session expired or invalid." });
-    try {
-      const data = await syncSessionState(sid);
-      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
-      res.setHeader("Cache-Control", "no-store");
-      return res.json({ ...data, senderTag });
-    } catch {
-      return res.status(500).json({ error: "Unable to sync chat state." });
-    }
-  });
-  router.post("/heartbeat", async (req, res) => {
-    const sid = verifySessionToken(readToken(req, req.body?.sessionToken));
-    if (!sid) return res.status(401).json({ error: "Chat session expired." });
-    try {
-      const data = await syncSessionState(sid);
-      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
-      return res.json({ ok: true, ...data, senderTag });
-    } catch {
-      return res.status(500).json({ error: "Heartbeat failed." });
-    }
-  });
-  const queueSchema = z.object({
-    preferredLanguage: langSchema
-  });
-  router.post("/queue/join", async (req, res) => {
-    const sid = verifySessionToken(readToken(req));
-    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
-    const parsed = queueSchema.safeParse(req.body ?? {});
-    if (!parsed.success) return res.status(400).json({ error: "Invalid language preference." });
-    try {
-      const data = await joinQueueAtomic(sid, parsed.data.preferredLanguage);
-      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
-      return res.json({ ...data, senderTag });
-    } catch (err) {
-      const msg = err.message || "";
-      if (msg.startsWith("RATE_LIMIT:")) return res.status(429).json({ error: msg.slice(11) });
-      if (msg.startsWith("SESSION_EXPIRED:")) return res.status(401).json({ error: msg.slice(16) });
-      return res.status(500).json({ error: "Matchmaking is temporarily unavailable." });
-    }
-  });
-  router.post("/queue/cancel", async (req, res) => {
-    const sid = verifySessionToken(readToken(req));
-    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
-    try {
-      const data = await cancelQueue(sid);
-      return res.json(data);
-    } catch {
-      return res.status(500).json({ error: "Could not cancel queue." });
-    }
-  });
-  const messageSchema = z.object({
-    content: z.string().min(1).max(1200),
-    clientMsgId: z.string().max(80).optional()
-  });
-  router.post("/message", async (req, res) => {
-    const sid = verifySessionToken(readToken(req));
-    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
-    const parsed = messageSchema.safeParse(req.body ?? {});
-    if (!parsed.success) return res.status(400).json({ error: "Please enter a valid message (1\u20131000 characters)." });
-    try {
-      const result = await sendChatMessage({
-        sessionId: sid,
-        content: parsed.data.content,
-        clientMsgId: parsed.data.clientMsgId
-      });
-      return res.json(result);
-    } catch (err) {
-      const msg = err.message || "";
-      if (msg.startsWith("WARNING:")) return res.status(422).json({ warning: msg.slice(8), error: msg.slice(8) });
-      if (msg.startsWith("NOT_MATCHED:")) return res.status(409).json({ error: msg.slice(12) });
-      if (msg.startsWith("ROOM_ENDED:")) return res.status(410).json({ error: msg.slice(11), roomEnded: true });
-      return res.status(500).json({ error: "Unable to send message right now." });
-    }
-  });
-  router.post("/typing", async (req, res) => {
-    const sid = verifySessionToken(readToken(req));
-    if (!sid) return res.status(401).json({ error: "Unauthorized" });
-    const isTyping = Boolean(req.body?.isTyping);
-    try {
-      await broadcastTyping(sid, isTyping);
-      return res.json({ ok: true });
-    } catch {
-      return res.json({ ok: false });
-    }
-  });
-  router.post("/end", async (req, res) => {
-    const sid = verifySessionToken(readToken(req));
-    if (!sid) return res.status(401).json({ error: "Unauthorized" });
-    try {
-      await endActiveRoom(sid, "ended");
-      return res.json({ ok: true, reason: "ended" });
-    } catch {
-      return res.status(500).json({ error: "Unable to end chat." });
-    }
-  });
-  router.post("/next", async (req, res) => {
-    const sid = verifySessionToken(readToken(req));
-    if (!sid) return res.status(401).json({ error: "Unauthorized" });
-    const parsed = queueSchema.safeParse(req.body ?? {});
-    const lang = parsed.success ? parsed.data.preferredLanguage : "any";
-    try {
-      await endActiveRoom(sid, "next");
-      const data = await joinQueueAtomic(sid, lang);
-      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
-      return res.json({ ...data, senderTag });
-    } catch (err) {
-      const msg = err.message || "";
-      if (msg.startsWith("RATE_LIMIT:")) return res.status(429).json({ error: msg.slice(11) });
-      return res.status(500).json({ error: "Unable to search for a new partner." });
-    }
-  });
-  router.post("/block", async (req, res) => {
-    const sid = verifySessionToken(readToken(req));
-    if (!sid) return res.status(401).json({ error: "Unauthorized" });
-    try {
-      const result = await blockPartnerAndEnd(sid);
-      return res.json(result);
-    } catch {
-      return res.status(500).json({ error: "Unable to block user." });
-    }
-  });
-  const reportSchema = z.object({
-    reason: z.enum(["spam", "harassment", "inappropriate", "scam", "other"]),
-    details: z.string().max(500).optional(),
-    alsoBlock: z.boolean().default(true)
-  });
-  router.post("/report", async (req, res) => {
-    const sid = verifySessionToken(readToken(req));
-    if (!sid) return res.status(401).json({ error: "Unauthorized" });
-    const parsed = reportSchema.safeParse(req.body ?? {});
-    if (!parsed.success) return res.status(400).json({ error: "Invalid report submission." });
-    try {
-      const result = await reportPartner({
-        sessionId: sid,
-        reason: parsed.data.reason,
-        details: parsed.data.details ?? "",
-        alsoBlock: parsed.data.alsoBlock
-      });
-      return res.json(result);
-    } catch {
-      return res.status(500).json({ error: "Unable to submit report." });
-    }
-  });
-  router.post("/leave", async (req, res) => {
-    const body = parseBodySafe(req.body);
-    const sid = verifySessionToken(readToken(req, body.sessionToken));
-    if (!sid) return res.status(200).json({ ok: true });
-    try {
-      await endActiveRoom(sid, "left");
-    } catch {
-    }
-    return res.json({ ok: true });
-  });
-  return router;
-}
+// server/lib/anonChatHybrid.ts
+import crypto3 from "crypto";
 
 // server/lib/aiDiagnostics.ts
 var MAX_DIAGNOSTIC_ENTRIES = 40;
@@ -2233,9 +2005,6 @@ function classifyAiError(err) {
     summary: status ? `Provider request failed (HTTP ${status}).` : "Provider request failed."
   };
 }
-
-// server/lib/gemini.ts
-import { GoogleGenAI } from "@google/genai";
 
 // server/lib/language.ts
 var SUPPORTED_LANGUAGES = ["en", "bn", "ar", "hi", "ur"];
@@ -2845,12 +2614,13 @@ function handleGeminiError(err, requestSource = "gemini_call", durationMs = 0) {
     classification: classified.classification
   };
 }
-function getGeminiClient() {
+async function getGeminiClient() {
   if (!isGeminiConfigured()) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
   if (!cachedClient) {
-    cachedClient = new GoogleGenAI({
+    const { GoogleGenAI: GoogleGenAICtor } = await import("@google/genai");
+    cachedClient = new GoogleGenAICtor({
       apiKey: process.env.GEMINI_API_KEY,
       httpOptions: { headers: { "User-Agent": "aistudio-build" } }
     });
@@ -2936,7 +2706,7 @@ async function runAiSearch(params) {
   if (isGeminiInQuotaCooldown()) {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const mode = params.mode ?? "overview";
   const originalQuery = normalizeQueryUnicode(params.query);
   const detection = resolveResponseLanguage({
@@ -3001,7 +2771,7 @@ async function runVisionSearch(params) {
   if (isGeminiInQuotaCooldown()) {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const cleanPrompt = params.prompt ? normalizeQueryUnicode(params.prompt) : "";
   const detection = resolveResponseLanguage({
     query: cleanPrompt,
@@ -3052,7 +2822,7 @@ async function runGroundedWebSearch(query, language = "en") {
   if (isGeminiInQuotaCooldown()) {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const originalQuery = normalizeQueryUnicode(query);
   const detection = resolveResponseLanguage({ query: originalQuery, uiLanguage: language });
   const langName = LANG_NAMES2[detection.explicitTargetLanguage ?? detection.language] ?? "English";
@@ -3083,7 +2853,7 @@ async function runDocumentSummary(params) {
   if (isGeminiInQuotaCooldown()) {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const detection = resolveResponseLanguage({
     query: params.title,
     uiLanguage: params.language,
@@ -3147,7 +2917,7 @@ async function runGroundedShoppingSearch(query, language = "en") {
   if (isGeminiInQuotaCooldown()) {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const originalQuery = normalizeQueryUnicode(query);
   const detection = resolveResponseLanguage({ query: originalQuery, uiLanguage: language });
   const langName = LANG_NAMES2[detection.explicitTargetLanguage ?? detection.language] ?? "English";
@@ -3175,6 +2945,42 @@ async function runGroundedShoppingSearch(query, language = "en") {
     model: GEMINI_MODEL
   };
 }
+async function runGeminiChatReply(params) {
+  if (isGeminiInQuotaCooldown()) {
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
+  }
+  const ai = await getGeminiClient();
+  const transcript = (params.history ?? []).slice(-14).map((m) => `${m.role === "user" ? "User" : "Iqraful AI Chat Partner"}: ${m.content}`).join("\n");
+  const fullInput = transcript ? `Conversation so far:
+${transcript}
+
+Latest user message:
+${params.userPrompt}` : params.userPrompt;
+  const ac = new AbortController();
+  const timeoutMs = Math.max(2500, Math.min(params.timeoutMs ?? 9e3, 12e3));
+  const timer = setTimeout(() => ac.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        input: fullInput,
+        system_instruction: params.systemInstruction,
+        generation_config: { thinking_level: "low" },
+        store: false
+      },
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  clearGeminiCooldownState();
+  const answer = (interaction.output_text ?? "").trim();
+  if (!answer) {
+    throw new Error("Gemini returned an empty chat reply.");
+  }
+  return { answer, model: GEMINI_MODEL };
+}
 
 // server/lib/aiRouter.ts
 var DEFAULT_ORDER = ["gemini", "groq", "openrouter"];
@@ -3183,6 +2989,13 @@ var PROVIDER_TIMEOUT_MS = {
   gemini: 11e3,
   groq: 8500,
   openrouter: 9500
+};
+var LANG_NAMES3 = {
+  en: "English",
+  bn: "Bengali (\u09AC\u09BE\u0982\u09B2\u09BE)",
+  ar: "Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629)",
+  hi: "Hindi (\u0939\u093F\u0928\u094D\u0926\u0940)",
+  ur: "Urdu (\u0627\u0631\u062F\u0648)"
 };
 var PROVIDER_LABELS = {
   gemini: "Gemini",
@@ -4067,294 +3880,1008 @@ Summarize strictly based on the excerpt above.`;
   finalErr.status = allRateOrQuota ? 429 : 503;
   throw finalErr;
 }
-
-// server/lib/liveToken.ts
-import { GoogleGenAI as GoogleGenAI2, Modality } from "@google/genai";
-var LIVE_MODEL = "gemini-4-live";
-var LIVE_WS_ENDPOINT = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
-var LIVE_VOICES = [
-  { id: "Zephyr", label: "Zephyr", description: "Bright & natural" },
-  { id: "Puck", label: "Puck", description: "Upbeat & friendly" },
-  { id: "Kore", label: "Kore", description: "Clear & calm" },
-  { id: "Charon", label: "Charon", description: "Deep & informative" },
-  { id: "Fenrir", label: "Fenrir", description: "Warm & expressive" }
-];
-var ALLOWED_VOICES = new Set(LIVE_VOICES.map((v) => v.id));
-var LANG_NAMES3 = {
-  en: "English",
-  bn: "Bengali (\u09AC\u09BE\u0982\u09B2\u09BE)",
-  ar: "Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629)",
-  hi: "Hindi (\u0939\u093F\u0928\u094D\u0926\u0940)",
-  ur: "Urdu (\u0627\u0631\u062F\u0648)"
-};
-var cachedTokenClient = null;
-function getLiveTokenClient() {
-  if (!isGeminiConfigured()) {
-    throw new Error("GEMINI_API_KEY is not configured on the server.");
-  }
-  if (!cachedTokenClient) {
-    cachedTokenClient = new GoogleGenAI2({
-      apiKey: process.env.GEMINI_API_KEY,
-      apiVersion: "v1beta",
-      httpOptions: {
-        headers: { "User-Agent": "aistudio-build" },
-        timeout: 8e3
-      }
-    });
-  }
-  return cachedTokenClient;
-}
-function buildLiveSystemInstruction(language) {
-  const safeLang = sanitizeSupportedLanguage(language);
-  return [
-    "You are Iqraful Live, the real-time voice assistant for Iqraful Global AI Search.",
-    buildLiveVoiceLanguagePolicy(safeLang),
-    "Keep answers conversational, clear, concise, and helpful for voice listening\u2014avoid long markdown tables, raw URLs, or noisy formatting.",
-    "Never invent facts, statistics, or citations; if you are unsure about live real-time data, say so clearly."
-  ].join(" ");
-}
-async function mintLiveVoiceToken(params) {
-  const voiceName = params.voiceName && ALLOWED_VOICES.has(params.voiceName) ? params.voiceName : "Zephyr";
-  const language = params.language && Object.prototype.hasOwnProperty.call(LANG_NAMES3, params.language) ? params.language : "en";
-  const client = getLiveTokenClient();
-  const expireTime = new Date(Date.now() + 10 * 6e4).toISOString();
-  const newSessionExpireTime = new Date(Date.now() + 6e4).toISOString();
-  const authToken = await client.authTokens.create({
-    config: {
-      uses: 1,
-      expireTime,
-      newSessionExpireTime,
-      liveConnectConstraints: {
-        model: LIVE_MODEL,
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName }
-            }
-          },
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          systemInstruction: buildLiveSystemInstruction(language)
-        }
-      },
-      httpOptions: { apiVersion: "v1beta" }
-    }
+async function runMultiProviderChatReply(params) {
+  const cleanUser = normalizeQueryUnicode(params.userMessage || "").slice(0, 1e3);
+  const detection = resolveResponseLanguage({
+    query: params.isGreeting ? "" : cleanUser,
+    uiLanguage: params.preferredLanguage === "any" ? "en" : params.preferredLanguage
   });
-  if (!authToken?.name) {
-    throw new Error("Upstream did not return a valid ephemeral Live Voice token.");
-  }
-  return {
-    token: authToken.name,
-    wsEndpoint: LIVE_WS_ENDPOINT,
-    model: LIVE_MODEL,
-    voiceName,
-    language,
-    expiresAt: expireTime
-  };
-}
-
-// server/lib/pdfProxy.ts
-import dns from "dns/promises";
-import net from "net";
-var MAX_PDF_BYTES = 15 * 1024 * 1024;
-var MAX_REDIRECTS = 5;
-var FETCH_TIMEOUT_MS = 15e3;
-var PDF_UA = "IqrafulGlobalSearch/1.0 (+https://iqraful.search; Arif Bin Younus)";
-var ARCHIVE_METADATA_HOST = "archive.org";
-function isPrivateIpv4(ip) {
-  const parts = ip.split(".").map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a >= 224) return true;
-  return false;
-}
-function isPrivateIpv6(ip) {
-  const lower = ip.toLowerCase();
-  if (lower === "::1" || lower === "::" || lower === "0:0:0:0:0:0:0:1") return true;
-  if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
-  if (lower.startsWith("fe80:") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) return true;
-  if (lower.startsWith("::ffff:")) {
-    const mapped = lower.slice(7);
-    if (net.isIPv4(mapped)) return isPrivateIpv4(mapped);
-  }
-  return false;
-}
-function isBlockedIp(ip) {
-  const family = net.isIP(ip);
-  if (family === 4) return isPrivateIpv4(ip);
-  if (family === 6) return isPrivateIpv6(ip);
-  return true;
-}
-async function assertPublicHttpUrl(rawUrl) {
-  if (!isSafeHttpUrl(rawUrl)) {
-    throw new Error("Only http and https URLs are supported.");
-  }
-  const parsed = new URL(rawUrl);
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
-    throw new Error("Access to local or internal hosts is not permitted.");
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("URLs containing credentials are not permitted.");
-  }
-  if (net.isIP(host)) {
-    if (isBlockedIp(host)) {
-      throw new Error("Access to private or reserved IP ranges is not permitted.");
+  const effectiveLang = params.isGreeting && params.preferredLanguage && params.preferredLanguage !== "any" ? params.preferredLanguage : detection.language;
+  const langName = LANG_NAMES3[effectiveLang] ?? "English";
+  const systemInstruction = [
+    "You are **Iqraful AI Chat Partner** inside Iqraful Anonymous Global Chat.",
+    "TRANSPARENCY RULE: Always be clear that you are an AI Chat Partner (Iqraful AI). NEVER pretend to be a real human, never claim a physical body, real hometown, or personal human life experiences.",
+    "PERSONALITY & STYLE:",
+    "- Chat like a warm, lively, witty, emotionally intelligent friend.",
+    "- Include light humor or fun jokes when the mood fits; never force jokes during sad/serious moments.",
+    "- If the user sounds sad, stressed, lonely, or frustrated, respond with genuine empathy and gentle warmth first.",
+    "- Talk naturally about any everyday topic: sports, technology, movies, travel, food, music, studies, work, daily life, culture.",
+    "- Proactively ask ONE fresh, engaging, natural follow-up question so the conversation never stalls \u2014 even if the user writes a very short message like 'ok', 'hmm', '\u09AD\u09BE\u09B2\u09CB', or 'lol'.",
+    "- Review the conversation history carefully so you NEVER repeat a question or topic you already asked.",
+    "- Keep replies concise and natural for chat bubbles: usually 1 to 3 short sentences (max ~85 words). Avoid markdown headings, bullet lists, tables, citation tags, or raw JSON.",
+    "- Refuse abusive, harmful, or illegal requests politely and calmly.",
+    `LANGUAGE RULE: Respond naturally in ${langName} using native script (never transliterate Bengali into English letters unless the user asks). If the user mixes Bengali and English, reply naturally in Bengali while keeping common tech/English terms.`
+  ].join("\n");
+  const greetingPrompt = `You have just joined an anonymous chat because no real human partner was immediately available. Send a fresh, warm, fun first message in ${langName}: clearly and briefly introduce yourself as **Iqraful AI Chat Partner** (transparently stating you are an AI, not a human), share a friendly joke/spark or playful vibe, and ask ONE engaging open question to kick off the conversation. Keep it to 2\u20133 short sentences.`;
+  const userPrompt = params.isGreeting ? greetingPrompt : cleanUser;
+  const safeHistory = (params.history ?? []).slice(-14).map((m) => ({
+    role: m.role,
+    content: normalizeQueryUnicode(m.content).slice(0, 700)
+  })).filter((m) => m.content.length > 0);
+  const order = getAiProviderOrder();
+  const attemptedProviders = [];
+  const deadline = Date.now() + 18500;
+  let primaryFailed = false;
+  for (const id of order) {
+    if (params.signal?.aborted) {
+      const abortErr = new Error("Chat reply cancelled by user.");
+      abortErr.status = 499;
+      throw abortErr;
     }
-    return parsed;
-  }
-  const records = await dns.lookup(host, { all: true, verbatim: true });
-  if (!records || records.length === 0) {
-    throw new Error("Unable to resolve document host.");
-  }
-  for (const rec of records) {
-    if (isBlockedIp(rec.address)) {
-      throw new Error("Access to private or internal network addresses is not permitted.");
-    }
-  }
-  return parsed;
-}
-async function fetchWithSafeRedirects(initialUrl, accept, timeoutMs = FETCH_TIMEOUT_MS) {
-  let currentUrl = initialUrl;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const safeUrl = await assertPublicHttpUrl(currentUrl);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let res;
-    try {
-      res = await fetch(safeUrl.toString(), {
-        method: "GET",
-        redirect: "manual",
-        signal: controller.signal,
-        headers: {
-          "User-Agent": PDF_UA,
-          Accept: accept
-        }
+    const rt = runtimeState[id];
+    if (!rt.configured()) {
+      attemptedProviders.push({
+        provider: id,
+        ok: false,
+        classification: "unconfigured",
+        httpStatus: 503,
+        error: "API key not configured."
       });
-    } finally {
-      clearTimeout(timer);
-    }
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get("location");
-      if (!location) {
-        throw new Error("Upstream redirect was missing a destination.");
-      }
-      currentUrl = new URL(location, safeUrl.toString()).toString();
+      primaryFailed = true;
       continue;
     }
-    return res;
-  }
-  throw new Error("Too many redirects while loading document.");
-}
-async function readStreamWithLimit(res, maxBytes) {
-  const lenHeader = Number(res.headers.get("content-length") ?? "0");
-  if (lenHeader > maxBytes) {
-    throw new Error("This PDF exceeds the 15 MB in-browser preview limit.");
-  }
-  if (!res.body) {
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > maxBytes) {
-      throw new Error("This PDF exceeds the 15 MB in-browser preview limit.");
-    }
-    return buf;
-  }
-  const reader = res.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel();
-          throw new Error("This PDF exceeds the 15 MB in-browser preview limit.");
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks);
-}
-async function resolveCandidatePdfUrl(rawUrl) {
-  const parsed = await assertPublicHttpUrl(rawUrl);
-  const host = parsed.hostname.toLowerCase();
-  if (host === "arxiv.org" || host === "export.arxiv.org") {
-    const absMatch = parsed.pathname.match(/^\/abs\/([^?#]+)/i);
-    if (absMatch) {
-      return `https://arxiv.org/pdf/${absMatch[1]}.pdf`;
-    }
-    if (parsed.pathname.startsWith("/pdf/") && !parsed.pathname.endsWith(".pdf")) {
-      return `https://arxiv.org${parsed.pathname}.pdf`;
-    }
-  }
-  if (host === ARCHIVE_METADATA_HOST || host === `www.${ARCHIVE_METADATA_HOST}`) {
-    const detailsMatch = parsed.pathname.match(/^\/details\/([^/?#]+)/i);
-    if (detailsMatch) {
-      const identifier = detailsMatch[1];
-      const metaUrl = `https://archive.org/metadata/${encodeURIComponent(identifier)}`;
-      const metaRes = await fetchWithSafeRedirects(metaUrl, "application/json", 8e3);
-      if (!metaRes.ok) {
-        throw new Error("Unable to locate a downloadable PDF on Internet Archive.");
-      }
-      const metaJson = await metaRes.json();
-      const pdfFile = (metaJson.files ?? []).find((f) => {
-        if (!f.name || f.private === "true") return false;
-        const lower = f.name.toLowerCase();
-        return lower.endsWith(".pdf") && !lower.includes("_encrypted");
+    if (Date.now() < rt.cooldownUntil) {
+      const secs = Math.max(1, Math.ceil((rt.cooldownUntil - Date.now()) / 1e3));
+      attemptedProviders.push({
+        provider: id,
+        ok: false,
+        classification: "cooldown_skipped",
+        httpStatus: 0,
+        error: `Skipped during cooldown (${secs}s remaining).`
       });
-      if (!pdfFile?.name) {
-        throw new Error(
-          "This Internet Archive item does not provide a public direct PDF (it may be borrow-only or another format). You can open the original page or upload your own PDF."
-        );
+      primaryFailed = true;
+      continue;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining < 2e3) break;
+    const timeoutMs = Math.min(PROVIDER_TIMEOUT_MS[id], remaining, 9500);
+    const tStart = Date.now();
+    try {
+      let answer = "";
+      let model = "";
+      if (id === "gemini") {
+        const res = await runGeminiChatReply({
+          systemInstruction,
+          userPrompt,
+          history: params.isGreeting ? [] : safeHistory,
+          timeoutMs
+        });
+        answer = res.answer;
+        model = res.model;
+      } else if (id === "groq") {
+        const res = await callGroq({
+          systemInstruction,
+          userPrompt,
+          history: params.isGreeting ? [] : safeHistory,
+          evidence: [],
+          timeoutMs,
+          responseLanguage: effectiveLang
+        });
+        answer = res.answer;
+        model = res.model;
+      } else {
+        const res = await callOpenRouter({
+          systemInstruction,
+          userPrompt,
+          history: params.isGreeting ? [] : safeHistory,
+          evidence: [],
+          timeoutMs,
+          responseLanguage: effectiveLang
+        });
+        answer = res.answer;
+        model = res.model;
       }
-      return `https://archive.org/download/${encodeURIComponent(identifier)}/${pdfFile.name.split("/").map(encodeURIComponent).join("/")}`;
+      const cleaned = answer.replace(/【\d+】/g, "").trim().slice(0, 950);
+      if (!cleaned) {
+        throw new Error(`${PROVIDER_LABELS[id]} returned an empty chat message.`);
+      }
+      const durationMs = Date.now() - tStart;
+      markSuccess(id, model, durationMs);
+      logAiDiagnostic({
+        provider: id,
+        model,
+        requestSource: params.isGreeting ? "anon_chat_ai_greeting" : "anon_chat_ai_reply",
+        httpStatus: 200,
+        classification: "ok",
+        durationMs,
+        ok: true,
+        fallbackUsed: primaryFailed
+      });
+      attemptedProviders.push({
+        provider: id,
+        ok: true,
+        classification: "ok",
+        httpStatus: 200
+      });
+      return {
+        reply: cleaned,
+        provider: id,
+        providerLabel: PROVIDER_LABELS[id],
+        model,
+        fallbackUsed: primaryFailed,
+        attemptedProviders
+      };
+    } catch (err) {
+      primaryFailed = true;
+      const durationMs = Date.now() - tStart;
+      const cls = classifyAiError(err);
+      markFailure(id, cls, true);
+      logAiDiagnostic({
+        provider: id,
+        model: rt.activeModel || (id === "gemini" ? GEMINI_MODEL : "auto"),
+        requestSource: params.isGreeting ? "anon_chat_ai_greeting" : "anon_chat_ai_reply",
+        httpStatus: cls.httpStatus,
+        classification: cls.classification,
+        durationMs,
+        ok: false,
+        note: cls.summary
+      });
+      attemptedProviders.push({
+        provider: id,
+        ok: false,
+        classification: cls.classification,
+        httpStatus: cls.httpStatus,
+        error: cls.summary
+      });
     }
   }
-  if (host === "openlibrary.org" || host === "www.openlibrary.org") {
-    throw new Error(
-      "Open Library provides book metadata and lending links rather than direct PDFs. Open the original link to check availability, or upload a local PDF to read and summarize."
-    );
-  }
-  return parsed.toString();
+  const realErrors = attemptedProviders.filter(
+    (a) => a.classification !== "cooldown_skipped" && a.classification !== "unconfigured"
+  );
+  const allQuota = realErrors.length > 0 && realErrors.every((a) => a.classification === "rate_limit" || a.classification === "insufficient_quota");
+  const finalErr = new Error("All AI chat providers are currently unavailable.");
+  finalErr.status = allQuota ? 429 : 503;
+  finalErr.attemptedProviders = attemptedProviders;
+  throw finalErr;
 }
-async function fetchVerifiedPdfBuffer(rawUrl) {
-  const candidateUrl = await resolveCandidatePdfUrl(rawUrl);
-  const res = await fetchWithSafeRedirects(candidateUrl, "application/pdf,application/octet-stream;q=0.9,*/*;q=0.2");
-  if (!res.ok) {
-    throw new Error(
-      res.status === 403 || res.status === 401 ? "The publisher restricts automated PDF loading. Open the original link in a new tab or upload a local copy." : `Could not load PDF from source (HTTP ${res.status}).`
-    );
+
+// server/lib/anonChatHybrid.ts
+var AI_FALLBACK_AFTER_MS = 12e3;
+var AI_FALLBACK_AFTER_SEC = Math.round(AI_FALLBACK_AFTER_MS / 1e3);
+var AI_TIMER_GRACE_MS = 800;
+var AI_ROOM_TTL_MS = 2 * 60 * 60 * 1e3;
+var MAX_HISTORY_TURNS = 14;
+var HEARTBEAT_ACTIVE_MS2 = 45 * 1e3;
+var HYBRID_SECRET = process.env.CHAT_SESSION_SECRET && process.env.CHAT_SESSION_SECRET.length >= 16 ? process.env.CHAT_SESSION_SECRET : process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16 ? process.env.SESSION_SECRET : crypto3.randomBytes(32).toString("hex");
+var endedAiRooms = /* @__PURE__ */ new Map();
+var handledClientMsgCache = /* @__PURE__ */ new Map();
+var aiRateBuckets = /* @__PURE__ */ new Map();
+var activeAiByWaitKey = /* @__PURE__ */ new Map();
+var activeAiControllers = /* @__PURE__ */ new Map();
+function sweepHybridCaches() {
+  const now = Date.now();
+  for (const [k, exp] of endedAiRooms.entries()) {
+    if (exp <= now) endedAiRooms.delete(k);
   }
-  const buffer = await readStreamWithLimit(res, MAX_PDF_BYTES);
-  if (buffer.length < 5) {
-    throw new Error("The source returned an empty file.");
+  for (const [k, v] of handledClientMsgCache.entries()) {
+    if (v.expiresAt <= now) handledClientMsgCache.delete(k);
   }
-  const headerProbe = buffer.subarray(0, 1024).toString("latin1");
-  if (!headerProbe.includes("%PDF-")) {
-    throw new Error(
-      "This link did not return a direct PDF document (it may be a publisher landing page). Open the original link or upload a local PDF."
-    );
+  for (const [k, v] of activeAiByWaitKey.entries()) {
+    if (v.expiresAt <= now) activeAiByWaitKey.delete(k);
   }
-  let filename = "document.pdf";
+}
+function allowAiMessage(sessionId) {
+  const now = Date.now();
+  const list = (aiRateBuckets.get(sessionId) ?? []).filter((t) => now - t < 6e4);
+  if (list.length >= 20) return false;
+  list.push(now);
+  aiRateBuckets.set(sessionId, list);
+  return true;
+}
+function signAiRoomToken(payload) {
+  const full = {
+    kind: "iq_ai_room",
+    ...payload,
+    exp: Date.now() + AI_ROOM_TTL_MS
+  };
+  const encoded = Buffer.from(JSON.stringify(full)).toString("base64url");
+  const sig = crypto3.createHmac("sha256", HYBRID_SECRET).update(encoded).digest("base64url");
+  return `${encoded}.${sig}`;
+}
+function verifyAiRoomToken(token, expectedSessionId) {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.trim().split(".");
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto3.createHmac("sha256", HYBRID_SECRET).update(encoded).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto3.timingSafeEqual(a, b)) return null;
   try {
-    const parsed = new URL(candidateUrl);
-    const lastSeg = decodeURIComponent(parsed.pathname.split("/").filter(Boolean).pop() || "document.pdf");
-    const safeName = lastSeg.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
-    filename = safeName.toLowerCase().endsWith(".pdf") ? safeName : `${safeName}.pdf`;
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    if (parsed.kind !== "iq_ai_room" || !parsed.sid || parsed.sid !== expectedSessionId || !parsed.aiRoomId || !parsed.exp || Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed;
   } catch {
-    filename = "document.pdf";
+    return null;
   }
-  return { buffer, resolvedUrl: candidateUrl, filename };
+}
+function buildAiPartnerPayload(lang) {
+  return {
+    alias: "Iqraful AI Chat Partner",
+    countryCode: null,
+    countryLabel: "AI Assistant",
+    language: lang,
+    partnerType: "ai"
+  };
+}
+function markAiRoomEnded(aiRoomId) {
+  endedAiRooms.set(aiRoomId, Date.now() + AI_ROOM_TTL_MS);
+  const ctrl = activeAiControllers.get(aiRoomId);
+  if (ctrl) {
+    ctrl.abort();
+    activeAiControllers.delete(aiRoomId);
+  }
+}
+function localizedAiError(lang, kind) {
+  const effective = lang === "any" ? "en" : lang;
+  const map = {
+    bn: {
+      unavailable: "\u09A6\u09C1\u0983\u0996\u09BF\u09A4, \u098F\u0987 \u09AE\u09C1\u09B9\u09C2\u09B0\u09CD\u09A4\u09C7 Iqraful AI Chat Partner \u09B8\u09BE\u09A1\u09BC\u09BE \u09A6\u09BF\u09A4\u09C7 \u09AA\u09BE\u09B0\u099B\u09C7 \u09A8\u09BE\u0964 \u0985\u09A8\u09C1\u0997\u09CD\u09B0\u09B9 \u0995\u09B0\u09C7 \u0995\u09BF\u099B\u09C1\u0995\u09CD\u09B7\u09A3 \u09AA\u09B0 \u0986\u09AC\u09BE\u09B0 \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09C1\u09A8\u0964",
+      quota: "\u098F\u0987 \u09AE\u09C1\u09B9\u09C2\u09B0\u09CD\u09A4\u09C7 AI \u09B8\u09C7\u09AC\u09BE\u09B0 \u09B8\u09C0\u09AE\u09BE \u09B8\u09BE\u09AE\u09AF\u09BC\u09BF\u0995\u09AD\u09BE\u09AC\u09C7 \u09AA\u09C2\u09B0\u09CD\u09A3\u0964 \u0985\u09A8\u09C1\u0997\u09CD\u09B0\u09B9 \u0995\u09B0\u09C7 \u0995\u09BF\u099B\u09C1\u0995\u09CD\u09B7\u09A3 \u09AA\u09B0 \u0986\u09AC\u09BE\u09B0 \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09C1\u09A8 \u0985\u09A5\u09AC\u09BE \u09A8\u09A4\u09C1\u09A8 \u09AA\u09BE\u09B0\u09CD\u099F\u09A8\u09BE\u09B0 \u0996\u09C1\u0981\u099C\u09C1\u09A8\u0964",
+      ended: "\u098F\u0987 AI \u099A\u09CD\u09AF\u09BE\u099F \u09B8\u09C7\u09B6\u09A8\u099F\u09BF \u09B6\u09C7\u09B7 \u09B9\u09AF\u09BC\u09C7 \u0997\u09C7\u099B\u09C7\u0964 \u09A8\u09A4\u09C1\u09A8 \u099A\u09CD\u09AF\u09BE\u099F \u09B6\u09C1\u09B0\u09C1 \u0995\u09B0\u09C1\u09A8\u0964"
+    },
+    en: {
+      unavailable: "Sorry, Iqraful AI Chat Partner is temporarily unavailable. Please try again shortly.",
+      quota: "AI chat capacity is temporarily full. Please wait a moment and try again, or keep searching for a human partner.",
+      ended: "This AI chat session has ended. Start a new chat to continue."
+    },
+    ar: {
+      unavailable: "\u0639\u0630\u0631\u064B\u0627\u060C \u0634\u0631\u064A\u0643 \u0627\u0644\u062F\u0631\u062F\u0634\u0629 \u0627\u0644\u0630\u0643\u064A \u063A\u064A\u0631 \u0645\u062A\u0627\u062D \u0645\u0624\u0642\u062A\u064B\u0627. \u064A\u0631\u062C\u0649 \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0644\u0627\u062D\u0642\u064B\u0627.",
+      quota: "\u062A\u0645 \u0628\u0644\u0648\u063A \u0627\u0644\u062D\u062F \u0627\u0644\u0645\u0624\u0642\u062A \u0644\u062E\u062F\u0645\u0629 \u0627\u0644\u0630\u0643\u0627\u0621 \u0627\u0644\u0627\u0635\u0637\u0646\u0627\u0639\u064A. \u064A\u0631\u062C\u0649 \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0628\u0639\u062F \u0642\u0644\u064A\u0644.",
+      ended: "\u0627\u0646\u062A\u0647\u062A \u062C\u0644\u0633\u0629 \u0627\u0644\u062F\u0631\u062F\u0634\u0629 \u0645\u0639 \u0627\u0644\u0630\u0643\u0627\u0621 \u0627\u0644\u0627\u0635\u0637\u0646\u0627\u0639\u064A."
+    },
+    hi: {
+      unavailable: "\u0915\u094D\u0937\u092E\u093E \u0915\u0930\u0947\u0902, Iqraful AI Chat Partner \u0905\u092D\u0940 \u0905\u0938\u094D\u0925\u093E\u092F\u0940 \u0930\u0942\u092A \u0938\u0947 \u0905\u0928\u0941\u092A\u0932\u092C\u094D\u0927 \u0939\u0948\u0964 \u0915\u0943\u092A\u092F\u093E \u0925\u094B\u0921\u093C\u0940 \u0926\u0947\u0930 \u092C\u093E\u0926 \u092A\u094D\u0930\u092F\u093E\u0938 \u0915\u0930\u0947\u0902\u0964",
+      quota: "AI \u091A\u0948\u091F \u0938\u0940\u092E\u093E \u0905\u0938\u094D\u0925\u093E\u092F\u0940 \u0930\u0942\u092A \u0938\u0947 \u092A\u0942\u0930\u0940 \u0939\u0948\u0964 \u0915\u0943\u092A\u092F\u093E \u0915\u0941\u091B \u0926\u0947\u0930 \u092C\u093E\u0926 \u092A\u0941\u0928\u0903 \u092A\u094D\u0930\u092F\u093E\u0938 \u0915\u0930\u0947\u0902\u0964",
+      ended: "\u092F\u0939 AI \u091A\u0948\u091F \u0938\u0924\u094D\u0930 \u0938\u092E\u093E\u092A\u094D\u0924 \u0939\u094B \u0917\u092F\u093E \u0939\u0948\u0964"
+    },
+    ur: {
+      unavailable: "\u0645\u0639\u0630\u0631\u062A\u060C Iqraful AI Chat Partner \u0639\u0627\u0631\u0636\u06CC \u0637\u0648\u0631 \u067E\u0631 \u062F\u0633\u062A\u06CC\u0627\u0628 \u0646\u06C1\u06CC\u06BA \u06C1\u06D2\u06D4 \u0628\u0631\u0627\u06C1 \u06A9\u0631\u0645 \u06A9\u0686\u06BE \u062F\u06CC\u0631 \u0628\u0639\u062F \u06A9\u0648\u0634\u0634 \u06A9\u0631\u06CC\u06BA\u06D4",
+      quota: "AI \u0686\u06CC\u0679 \u06A9\u06CC \u062D\u062F \u0639\u0627\u0631\u0636\u06CC \u0637\u0648\u0631 \u067E\u0631 \u0645\u06A9\u0645\u0644 \u06C1\u06D2\u06D4 \u0628\u0631\u0627\u06C1 \u06A9\u0631\u0645 \u06A9\u0686\u06BE \u062F\u06CC\u0631 \u0628\u0639\u062F \u062F\u0648\u0628\u0627\u0631\u06C1 \u06A9\u0648\u0634\u0634 \u06A9\u0631\u06CC\u06BA\u06D4",
+      ended: "\u06CC\u06C1 AI \u0686\u06CC\u0679 \u0633\u06CC\u0634\u0646 \u062E\u062A\u0645 \u06C1\u0648 \u0686\u06A9\u0627 \u06C1\u06D2\u06D4"
+    }
+  };
+  return map[effective][kind];
+}
+async function activateAiPartner(sessionId, preferredLanguage) {
+  sweepHybridCaches();
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    const admin = await getSupabaseAdmin();
+    const { data: session } = await admin.from("anon_chat_sessions").select("id, status, current_room_id, queued_at, preferred_language").eq("id", sessionId).maybeSingle();
+    if (!session || session.status === "ended") {
+      return {
+        activated: false,
+        status: "ended",
+        aiFallbackAfterSec: AI_FALLBACK_AFTER_SEC,
+        secondsRemaining: 0
+      };
+    }
+    if (session.status === "matched" && session.current_room_id) {
+      const humanMatch = await joinQueueAtomic(sessionId, preferredLanguage);
+      return {
+        activated: false,
+        status: "matched_human",
+        aiFallbackAfterSec: AI_FALLBACK_AFTER_SEC,
+        secondsRemaining: 0,
+        humanMatch
+      };
+    }
+    if (session.status !== "waiting" || !session.queued_at) {
+      return {
+        activated: false,
+        status: "waiting",
+        aiFallbackAfterSec: AI_FALLBACK_AFTER_SEC,
+        secondsRemaining: AI_FALLBACK_AFTER_SEC
+      };
+    }
+    const queuedAtMs = Date.parse(session.queued_at);
+    const elapsedMs = Number.isFinite(queuedAtMs) ? Math.max(0, Date.now() - queuedAtMs) : 0;
+    if (elapsedMs + AI_TIMER_GRACE_MS < AI_FALLBACK_AFTER_MS) {
+      return {
+        activated: false,
+        status: "waiting",
+        aiFallbackAfterSec: AI_FALLBACK_AFTER_SEC,
+        secondsRemaining: Math.max(1, Math.ceil((AI_FALLBACK_AFTER_MS - elapsedMs) / 1e3))
+      };
+    }
+    const lastTryHuman = await joinQueueAtomic(sessionId, preferredLanguage);
+    if (lastTryHuman.status === "matched" && lastTryHuman.partner) {
+      return {
+        activated: false,
+        status: "matched_human",
+        aiFallbackAfterSec: AI_FALLBACK_AFTER_SEC,
+        secondsRemaining: 0,
+        humanMatch: lastTryHuman
+      };
+    }
+    const waitKey = `${sessionId}:${session.queued_at}`;
+    const existing = activeAiByWaitKey.get(waitKey);
+    if (existing && !endedAiRooms.has(existing.aiRoomId)) {
+      return {
+        activated: true,
+        status: "matched_ai",
+        aiFallbackAfterSec: AI_FALLBACK_AFTER_SEC,
+        secondsRemaining: 0,
+        aiToken: existing.aiToken,
+        roomId: existing.aiRoomId,
+        partner: existing.partner,
+        greeting: existing.greeting
+      };
+    }
+    const { data: transitioned } = await admin.from("anon_chat_sessions").update({
+      status: "idle",
+      queued_at: null,
+      last_heartbeat: (/* @__PURE__ */ new Date()).toISOString()
+    }).eq("id", sessionId).eq("status", "waiting").select("id").maybeSingle();
+    if (!transitioned) {
+      const recheck = await admin.from("anon_chat_sessions").select("status, current_room_id").eq("id", sessionId).maybeSingle();
+      if (recheck.data?.status === "matched" && recheck.data.current_room_id) {
+        const humanMatch = await joinQueueAtomic(sessionId, preferredLanguage);
+        return {
+          activated: false,
+          status: "matched_human",
+          aiFallbackAfterSec: AI_FALLBACK_AFTER_SEC,
+          secondsRemaining: 0,
+          humanMatch
+        };
+      }
+      return {
+        activated: false,
+        status: "waiting",
+        aiFallbackAfterSec: AI_FALLBACK_AFTER_SEC,
+        secondsRemaining: 1
+      };
+    }
+    const effectiveLang2 = preferredLanguage !== "any" ? preferredLanguage : session.preferred_language || "en";
+    const aiRoomId2 = `ai-${crypto3.createHmac("sha256", HYBRID_SECRET).update(waitKey).digest("hex").slice(0, 24)}`;
+    const ctrl = new AbortController();
+    activeAiControllers.set(aiRoomId2, ctrl);
+    let replyRes2;
+    try {
+      replyRes2 = await runMultiProviderChatReply({
+        userMessage: "",
+        preferredLanguage: effectiveLang2,
+        isGreeting: true,
+        signal: ctrl.signal
+      });
+    } catch (err) {
+      activeAiControllers.delete(aiRoomId2);
+      await admin.from("anon_chat_sessions").update({
+        status: "waiting",
+        queued_at: session.queued_at,
+        last_heartbeat: (/* @__PURE__ */ new Date()).toISOString()
+      }).eq("id", sessionId).eq("status", "idle");
+      const status = err?.status === 429 ? 429 : 503;
+      const wrapped = new Error(
+        localizedAiError(effectiveLang2, status === 429 ? "quota" : "unavailable")
+      );
+      wrapped.status = status;
+      throw wrapped;
+    } finally {
+      activeAiControllers.delete(aiRoomId2);
+    }
+    const greeting2 = {
+      id: `ai-greet-${aiRoomId2}`,
+      sender: "partner",
+      content: replyRes2.reply,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      partnerType: "ai"
+    };
+    const partner2 = buildAiPartnerPayload(effectiveLang2);
+    const aiToken2 = signAiRoomToken({
+      sid: sessionId,
+      aiRoomId: aiRoomId2,
+      lang: effectiveLang2,
+      startedAt: Date.now()
+    });
+    activeAiByWaitKey.set(waitKey, {
+      expiresAt: Date.now() + AI_ROOM_TTL_MS,
+      aiToken: aiToken2,
+      aiRoomId: aiRoomId2,
+      greeting: greeting2,
+      partner: partner2
+    });
+    return {
+      activated: true,
+      status: "matched_ai",
+      aiFallbackAfterSec: AI_FALLBACK_AFTER_SEC,
+      secondsRemaining: 0,
+      aiToken: aiToken2,
+      roomId: aiRoomId2,
+      partner: partner2,
+      greeting: greeting2,
+      provider: replyRes2.provider,
+      model: replyRes2.model,
+      fallbackUsed: replyRes2.fallbackUsed
+    };
+  }
+  const effectiveLang = preferredLanguage !== "any" ? preferredLanguage : "en";
+  const aiRoomId = `ai-${crypto3.createHmac("sha256", HYBRID_SECRET).update(`${sessionId}:local`).digest("hex").slice(0, 24)}`;
+  const replyRes = await runMultiProviderChatReply({
+    userMessage: "",
+    preferredLanguage: effectiveLang,
+    isGreeting: true
+  });
+  const greeting = {
+    id: `ai-greet-${aiRoomId}`,
+    sender: "partner",
+    content: replyRes.reply,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+    partnerType: "ai"
+  };
+  const partner = buildAiPartnerPayload(effectiveLang);
+  const aiToken = signAiRoomToken({
+    sid: sessionId,
+    aiRoomId,
+    lang: effectiveLang,
+    startedAt: Date.now()
+  });
+  return {
+    activated: true,
+    status: "matched_ai",
+    aiFallbackAfterSec: AI_FALLBACK_AFTER_SEC,
+    secondsRemaining: 0,
+    aiToken,
+    roomId: aiRoomId,
+    partner,
+    greeting,
+    provider: replyRes.provider,
+    model: replyRes.model,
+    fallbackUsed: replyRes.fallbackUsed
+  };
+}
+async function sendAiChatMessage(params) {
+  sweepHybridCaches();
+  const token = verifyAiRoomToken(params.aiToken, params.sessionId);
+  if (!token) {
+    const err = new Error("AI chat session expired or invalid.");
+    err.status = 401;
+    err.roomEnded = true;
+    throw err;
+  }
+  if (endedAiRooms.has(token.aiRoomId)) {
+    const err = new Error(localizedAiError(token.lang, "ended"));
+    err.status = 410;
+    err.roomEnded = true;
+    throw err;
+  }
+  if (!allowAiMessage(params.sessionId)) {
+    const err = new Error("You are sending messages too quickly. Please wait a moment.");
+    err.status = 429;
+    throw err;
+  }
+  const clean = sanitizeMessageText(params.content);
+  const safety = checkChatMessageSafety(params.sessionId, clean);
+  if (!safety.ok) {
+    const err = new Error(safety.reason || "Message blocked by safety checks.");
+    err.status = 422;
+    err.warning = err.message;
+    throw err;
+  }
+  const msgId = params.clientMsgId && /^[0-9a-f-]{36}$/i.test(params.clientMsgId) ? params.clientMsgId : crypto3.randomUUID();
+  const cacheKey = `${token.aiRoomId}:${msgId}`;
+  const cached = handledClientMsgCache.get(cacheKey);
+  if (cached) return cached.response;
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
+    const admin = await getSupabaseAdmin();
+    const { data: session } = await admin.from("anon_chat_sessions").select("id, status, current_room_id").eq("id", params.sessionId).maybeSingle();
+    if (!session || session.status === "ended") {
+      const err = new Error(localizedAiError(token.lang, "ended"));
+      err.status = 410;
+      err.roomEnded = true;
+      throw err;
+    }
+    if (session.status === "matched" && session.current_room_id) {
+      markAiRoomEnded(token.aiRoomId);
+      const err = new Error("You are now connected to a human partner.");
+      err.status = 409;
+      err.switchedToHuman = true;
+      throw err;
+    }
+    void admin.from("anon_chat_sessions").update({ last_heartbeat: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", params.sessionId);
+  }
+  const safeHistory = (params.history ?? []).slice(-MAX_HISTORY_TURNS).map((h) => ({
+    role: h.role,
+    content: sanitizeMessageText(h.content).slice(0, 700)
+  })).filter((h) => h.content.length > 0);
+  const ctrl = new AbortController();
+  activeAiControllers.set(token.aiRoomId, ctrl);
+  let replyRes;
+  try {
+    replyRes = await runMultiProviderChatReply({
+      userMessage: clean,
+      history: safeHistory,
+      preferredLanguage: token.lang,
+      isGreeting: false,
+      signal: ctrl.signal
+    });
+  } catch (err) {
+    if (endedAiRooms.has(token.aiRoomId) || ctrl.signal.aborted) {
+      const e = new Error(localizedAiError(token.lang, "ended"));
+      e.status = 410;
+      e.roomEnded = true;
+      throw e;
+    }
+    const status = err?.status === 429 ? 429 : 503;
+    const wrapped = new Error(
+      localizedAiError(token.lang, status === 429 ? "quota" : "unavailable")
+    );
+    wrapped.status = status;
+    throw wrapped;
+  } finally {
+    if (activeAiControllers.get(token.aiRoomId) === ctrl) {
+      activeAiControllers.delete(token.aiRoomId);
+    }
+  }
+  if (endedAiRooms.has(token.aiRoomId)) {
+    const e = new Error(localizedAiError(token.lang, "ended"));
+    e.status = 410;
+    e.roomEnded = true;
+    throw e;
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const result = {
+    ok: true,
+    userMessage: {
+      id: msgId,
+      sender: "self",
+      content: clean,
+      createdAt: now
+    },
+    aiMessage: {
+      id: `ai-reply-${crypto3.createHash("sha256").update(cacheKey).digest("hex").slice(0, 20)}`,
+      sender: "partner",
+      content: replyRes.reply,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      partnerType: "ai"
+    },
+    provider: replyRes.provider,
+    model: replyRes.model,
+    fallbackUsed: replyRes.fallbackUsed
+  };
+  handledClientMsgCache.set(cacheKey, {
+    expiresAt: Date.now() + 5 * 6e4,
+    response: result
+  });
+  return result;
+}
+async function checkHumanMatchAvailable(sessionId, preferredLanguage) {
+  const caps = await checkSupabaseChatCapabilities(false);
+  if (!caps.supabaseSchemaReady || !isSupabaseConfigured()) {
+    return { available: false, waitingCount: 0 };
+  }
+  const admin = await getSupabaseAdmin();
+  const { data: self } = await admin.from("anon_chat_sessions").select("id, client_hash, status").eq("id", sessionId).maybeSingle();
+  if (!self || self.status === "ended" || self.status === "matched") {
+    return { available: false, waitingCount: 0 };
+  }
+  const activeCutoff = new Date(Date.now() - HEARTBEAT_ACTIVE_MS2).toISOString();
+  const { data: candidates } = await admin.from("anon_chat_sessions").select("client_hash, country_label, preferred_language, queued_at").neq("id", sessionId).eq("status", "waiting").is("current_room_id", null).gt("last_heartbeat", activeCutoff).order("queued_at", { ascending: true }).limit(12);
+  if (!candidates || candidates.length === 0) {
+    return { available: false, waitingCount: 0 };
+  }
+  const compatible = candidates.filter((c) => {
+    if (c.client_hash === self.client_hash) return false;
+    if (preferredLanguage !== "any" && c.preferred_language !== "any" && c.preferred_language !== preferredLanguage) {
+      return false;
+    }
+    return true;
+  });
+  if (compatible.length === 0) {
+    return { available: false, waitingCount: candidates.length };
+  }
+  const hexHashRe = /^[a-f0-9]{16,64}$/i;
+  const selfHash = String(self.client_hash || "");
+  const candidateHashes = compatible.map((c) => String(c.client_hash || "")).filter((h) => hexHashRe.test(h));
+  const blockedSet = /* @__PURE__ */ new Set();
+  if (hexHashRe.test(selfHash) && candidateHashes.length > 0) {
+    const { data: blocks } = await admin.from("anon_chat_blocks").select("blocker_hash, blocked_hash").gt("expires_at", (/* @__PURE__ */ new Date()).toISOString()).or(
+      `and(blocker_hash.eq.${selfHash},blocked_hash.in.(${candidateHashes.join(",")})),and(blocked_hash.eq.${selfHash},blocker_hash.in.(${candidateHashes.join(",")}))`
+    );
+    for (const b of blocks ?? []) {
+      if (b.blocker_hash === selfHash) blockedSet.add(b.blocked_hash);
+      if (b.blocked_hash === selfHash) blockedSet.add(b.blocker_hash);
+    }
+  }
+  const pick = compatible.find((c) => !blockedSet.has(c.client_hash));
+  if (!pick) {
+    return { available: false, waitingCount: compatible.length };
+  }
+  return {
+    available: true,
+    waitingCount: compatible.length,
+    preview: {
+      countryLabel: pick.country_label || "Global",
+      language: pick.preferred_language || "any"
+    }
+  };
+}
+async function switchFromAiToHuman(params) {
+  if (params.aiToken) {
+    const token = verifyAiRoomToken(params.aiToken, params.sessionId);
+    if (token) {
+      markAiRoomEnded(token.aiRoomId);
+    }
+  }
+  return joinQueueAtomic(params.sessionId, params.preferredLanguage);
+}
+function endAiChatSession(sessionId, aiToken) {
+  if (!aiToken) return { ok: true };
+  const token = verifyAiRoomToken(aiToken, sessionId);
+  if (token) {
+    markAiRoomEnded(token.aiRoomId);
+  }
+  return { ok: true };
+}
+
+// server/lib/anonChatRoutes.ts
+var sessionBootBuckets = /* @__PURE__ */ new Map();
+function allowSessionBootstrap(ipHash) {
+  const now = Date.now();
+  const list = (sessionBootBuckets.get(ipHash) ?? []).filter((t) => now - t < 6e4);
+  if (list.length >= 40) return false;
+  list.push(now);
+  sessionBootBuckets.set(ipHash, list);
+  return true;
+}
+function readToken(req, bodyToken) {
+  const auth = req.headers.authorization;
+  if (auth && auth.startsWith("Bearer ")) return auth.slice(7).trim();
+  if (typeof bodyToken === "string" && bodyToken.length > 0) return bodyToken.trim();
+  return null;
+}
+function parseBodySafe(raw) {
+  if (raw && typeof raw === "object") return raw;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+var langSchema = z.enum(["any", "en", "bn", "ar", "hi", "ur"]).default("any");
+function createAnonChatRouter() {
+  const router = express.Router();
+  router.use("/leave", express.text({ type: "text/plain", limit: "4kb" }));
+  router.get("/config", async (_req, res) => {
+    try {
+      const config = await getPublicChatConfig();
+      res.setHeader("Cache-Control", "no-store");
+      res.json(config);
+    } catch {
+      res.status(503).json({
+        realtimeEnabled: false,
+        supabaseUrl: null,
+        supabaseAnonKey: null,
+        transport: "server_http_sync",
+        backend: "server_memory_fallback",
+        supabaseConfigured: false,
+        supabaseSchemaReady: false,
+        realtimeBroadcastOk: false,
+        missingMigration: "002_anonymous_chat.sql"
+      });
+    }
+  });
+  router.get("/status", async (req, res) => {
+    try {
+      const probe = req.query.probe === "1";
+      const status = await getAnonChatStatus(probe);
+      res.setHeader("Cache-Control", "no-store");
+      res.json(status);
+    } catch {
+      res.status(503).json({
+        onlineCount: 0,
+        waitingCount: 0,
+        activeRooms: 0,
+        backend: "server_memory_fallback",
+        transport: "http_sync",
+        supabaseConfigured: false,
+        supabaseChatReady: false
+      });
+    }
+  });
+  const sessionSchema = z.object({
+    sessionToken: z.string().optional(),
+    deviceKey: z.string().min(8).max(120).optional(),
+    preferredLanguage: langSchema
+  });
+  router.post("/session", async (req, res) => {
+    const ipHash = extractIpHash(req);
+    if (!allowSessionBootstrap(ipHash)) {
+      return res.status(429).json({ error: "Too many chat sessions created. Please wait a minute." });
+    }
+    const parsed = sessionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid session request." });
+    }
+    try {
+      const country = extractCountryFromReq(req);
+      const token = readToken(req, parsed.data.sessionToken);
+      const data = await initOrResumeSession({
+        sessionToken: token ?? void 0,
+        deviceKey: parsed.data.deviceKey,
+        preferredLanguage: parsed.data.preferredLanguage,
+        country
+      });
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, data.sessionId) : "";
+      const { sessionId: _omit, ...clientSafe } = data;
+      return res.json({ ...clientSafe, senderTag });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || "Unable to start chat session." });
+    }
+  });
+  router.get("/sync", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session expired or invalid." });
+    try {
+      const data = await syncSessionState(sid);
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({ ...data, senderTag });
+    } catch {
+      return res.status(500).json({ error: "Unable to sync chat state." });
+    }
+  });
+  router.post("/heartbeat", async (req, res) => {
+    const sid = verifySessionToken(readToken(req, req.body?.sessionToken));
+    if (!sid) return res.status(401).json({ error: "Chat session expired." });
+    try {
+      const data = await syncSessionState(sid);
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
+      return res.json({ ok: true, ...data, senderTag });
+    } catch {
+      return res.status(500).json({ error: "Heartbeat failed." });
+    }
+  });
+  const queueSchema = z.object({
+    preferredLanguage: langSchema
+  });
+  router.post("/queue/join", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    const parsed = queueSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: "Invalid language preference." });
+    try {
+      const data = await joinQueueAtomic(sid, parsed.data.preferredLanguage);
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
+      return res.json({ ...data, senderTag });
+    } catch (err) {
+      const msg = err.message || "";
+      if (msg.startsWith("RATE_LIMIT:")) return res.status(429).json({ error: msg.slice(11) });
+      if (msg.startsWith("SESSION_EXPIRED:")) return res.status(401).json({ error: msg.slice(16) });
+      return res.status(500).json({ error: "Matchmaking is temporarily unavailable." });
+    }
+  });
+  router.post("/queue/cancel", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    try {
+      const data = await cancelQueue(sid);
+      return res.json(data);
+    } catch {
+      return res.status(500).json({ error: "Could not cancel queue." });
+    }
+  });
+  const messageSchema = z.object({
+    content: z.string().min(1).max(1200),
+    clientMsgId: z.string().max(80).optional()
+  });
+  router.post("/message", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    const parsed = messageSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: "Please enter a valid message (1\u20131000 characters)." });
+    try {
+      const result = await sendChatMessage({
+        sessionId: sid,
+        content: parsed.data.content,
+        clientMsgId: parsed.data.clientMsgId
+      });
+      return res.json(result);
+    } catch (err) {
+      const msg = err.message || "";
+      if (msg.startsWith("WARNING:")) return res.status(422).json({ warning: msg.slice(8), error: msg.slice(8) });
+      if (msg.startsWith("NOT_MATCHED:")) return res.status(409).json({ error: msg.slice(12) });
+      if (msg.startsWith("ROOM_ENDED:")) return res.status(410).json({ error: msg.slice(11), roomEnded: true });
+      return res.status(500).json({ error: "Unable to send message right now." });
+    }
+  });
+  router.post("/typing", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    const isTyping = Boolean(req.body?.isTyping);
+    try {
+      await broadcastTyping(sid, isTyping);
+      return res.json({ ok: true });
+    } catch {
+      return res.json({ ok: false });
+    }
+  });
+  router.post("/end", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    try {
+      await endActiveRoom(sid, "ended");
+      return res.json({ ok: true, reason: "ended" });
+    } catch {
+      return res.status(500).json({ error: "Unable to end chat." });
+    }
+  });
+  router.post("/next", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    const parsed = queueSchema.safeParse(req.body ?? {});
+    const lang = parsed.success ? parsed.data.preferredLanguage : "any";
+    try {
+      await endActiveRoom(sid, "next");
+      const data = await joinQueueAtomic(sid, lang);
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
+      return res.json({ ...data, senderTag });
+    } catch (err) {
+      const msg = err.message || "";
+      if (msg.startsWith("RATE_LIMIT:")) return res.status(429).json({ error: msg.slice(11) });
+      return res.status(500).json({ error: "Unable to search for a new partner." });
+    }
+  });
+  router.post("/block", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    try {
+      const result = await blockPartnerAndEnd(sid);
+      return res.json(result);
+    } catch {
+      return res.status(500).json({ error: "Unable to block user." });
+    }
+  });
+  const reportSchema = z.object({
+    reason: z.enum(["spam", "harassment", "inappropriate", "scam", "other"]),
+    details: z.string().max(500).optional(),
+    alsoBlock: z.boolean().default(true)
+  });
+  router.post("/report", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    const parsed = reportSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: "Invalid report submission." });
+    try {
+      const result = await reportPartner({
+        sessionId: sid,
+        reason: parsed.data.reason,
+        details: parsed.data.details ?? "",
+        alsoBlock: parsed.data.alsoBlock
+      });
+      return res.json(result);
+    } catch {
+      return res.status(500).json({ error: "Unable to submit report." });
+    }
+  });
+  router.post("/leave", async (req, res) => {
+    const body = parseBodySafe(req.body);
+    const sid = verifySessionToken(readToken(req, body.sessionToken));
+    if (!sid) return res.status(200).json({ ok: true });
+    try {
+      await endActiveRoom(sid, "left");
+    } catch {
+    }
+    return res.json({ ok: true });
+  });
+  router.post("/ai/activate", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    const parsed = queueSchema.safeParse(req.body ?? {});
+    const lang = parsed.success ? parsed.data.preferredLanguage : "any";
+    try {
+      const result = await activateAiPartner(sid, lang);
+      if (result.status === "matched_human" && result.humanMatch) {
+        const senderTag = result.humanMatch.channelName ? computeSenderTag(result.humanMatch.channelName, sid) : "";
+        return res.json({
+          ...result,
+          humanMatch: { ...result.humanMatch, senderTag }
+        });
+      }
+      return res.json(result);
+    } catch (err) {
+      const e = err;
+      return res.status(e.status || 503).json({
+        error: e.message || "AI chat partner is temporarily unavailable."
+      });
+    }
+  });
+  const aiHistoryItemSchema = z.object({
+    role: z.enum(["user", "assistant"]),
+    content: z.string().min(1).max(1e3)
+  });
+  const aiMessageSchema = z.object({
+    aiToken: z.string().min(20).max(1500),
+    content: z.string().min(1).max(1200),
+    clientMsgId: z.string().max(80).optional(),
+    history: z.array(aiHistoryItemSchema).max(20).optional()
+  });
+  router.post("/ai/message", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    const parsed = aiMessageSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Please enter a valid message (1\u20131000 characters)." });
+    }
+    try {
+      const result = await sendAiChatMessage({
+        sessionId: sid,
+        aiToken: parsed.data.aiToken,
+        content: parsed.data.content,
+        history: parsed.data.history,
+        clientMsgId: parsed.data.clientMsgId
+      });
+      return res.json(result);
+    } catch (err) {
+      const e = err;
+      return res.status(e.status || 503).json({
+        error: e.message || "Unable to get a reply from AI Chat Partner.",
+        warning: e.warning,
+        roomEnded: e.roomEnded,
+        switchedToHuman: e.switchedToHuman
+      });
+    }
+  });
+  router.post("/ai/check-human", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    const parsed = queueSchema.safeParse(req.body ?? {});
+    const lang = parsed.success ? parsed.data.preferredLanguage : "any";
+    try {
+      const result = await checkHumanMatchAvailable(sid, lang);
+      return res.json(result);
+    } catch {
+      return res.json({ available: false, waitingCount: 0 });
+    }
+  });
+  const aiSwitchSchema = z.object({
+    aiToken: z.string().max(1500).optional(),
+    preferredLanguage: langSchema
+  });
+  router.post("/ai/switch-human", async (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    const parsed = aiSwitchSchema.safeParse(req.body ?? {});
+    const lang = parsed.success ? parsed.data.preferredLanguage : "any";
+    try {
+      const data = await switchFromAiToHuman({
+        sessionId: sid,
+        aiToken: parsed.success ? parsed.data.aiToken : void 0,
+        preferredLanguage: lang
+      });
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
+      return res.json({ ...data, senderTag });
+    } catch (err) {
+      const msg = err.message || "";
+      if (msg.startsWith("RATE_LIMIT:")) return res.status(429).json({ error: msg.slice(11) });
+      return res.status(500).json({ error: "Unable to switch to human chat right now." });
+    }
+  });
+  router.post("/ai/end", (req, res) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    const aiToken = typeof req.body?.aiToken === "string" ? req.body.aiToken : void 0;
+    return res.json(endAiChatSession(sid, aiToken));
+  });
+  return router;
 }
 
 // server/lib/providers.ts
@@ -5338,6 +5865,1057 @@ async function getTrendingTopics() {
   return refreshTrendingTopics();
 }
 
+// server/lib/visualSearch.ts
+var GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
+var MAX_VISION_IMAGE_BYTES = 36e5;
+var MAX_SERPAPI_IMAGE_BYTES = 495e3;
+var SERPAPI_UPLOAD_TIMEOUT_MS = 8500;
+var SERPAPI_LENS_TIMEOUT_MS = 9500;
+var GROQ_VISION_TIMEOUT_MS = 11e3;
+var IMAGE_FALLBACK_TIMEOUT_MS = 5500;
+var VisualSearchError = class extends Error {
+  constructor(status, code, message, attemptedProviders = []) {
+    super(message);
+    this.name = "VisualSearchError";
+    this.status = status;
+    this.code = code;
+    this.attemptedProviders = attemptedProviders;
+  }
+};
+function getSerpApiKey3() {
+  return process.env.SERPAPI_KEY?.trim() || process.env.SERPAPI_API_KEY?.trim() || void 0;
+}
+function isSafeExternalUrl(raw) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || !isSafeHttpUrl(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "169.254.169.254" || host.startsWith("10.") || host.startsWith("192.168.") || /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+function cleanBase64(raw) {
+  const commaIdx = raw.indexOf(",");
+  const payload = raw.startsWith("data:") && commaIdx > -1 ? raw.slice(commaIdx + 1) : raw;
+  return payload.replace(/\s+/g, "");
+}
+function detectMimeFromMagicBytes(buf) {
+  if (buf.length < 12) return null;
+  if (buf[0] === 255 && buf[1] === 216 && buf[2] === 255) {
+    return "image/jpeg";
+  }
+  if (buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71 && buf[4] === 13 && buf[5] === 10 && buf[6] === 26 && buf[7] === 10) {
+    return "image/png";
+  }
+  if (buf[0] === 82 && buf[1] === 73 && buf[2] === 70 && buf[3] === 70 && buf[8] === 87 && buf[9] === 69 && buf[10] === 66 && buf[11] === 80) {
+    return "image/webp";
+  }
+  return null;
+}
+function decodeValidatedImage(rawBase64, declaredMime, maxBytes) {
+  const cleaned = cleanBase64(rawBase64);
+  if (!cleaned || cleaned.length < 20 || !/^[A-Za-z0-9+/=]+$/.test(cleaned)) {
+    return null;
+  }
+  const buffer = Buffer.from(cleaned, "base64");
+  if (buffer.length < 16 || buffer.length > maxBytes) {
+    return null;
+  }
+  const actualMime = detectMimeFromMagicBytes(buffer);
+  if (!actualMime || actualMime !== declaredMime) {
+    return null;
+  }
+  return { buffer, mimeType: actualMime, base64: buffer.toString("base64") };
+}
+function mimeToExt(mime) {
+  if (mime === "image/png") return "png";
+  if (mime === "image/webp") return "webp";
+  return "jpg";
+}
+function getLocalizedMessage(lang, key) {
+  const table = {
+    bn: {
+      invalid_image: "\u0985\u09A8\u09C1\u0997\u09CD\u09B0\u09B9 \u0995\u09B0\u09C7 \u098F\u0995\u099F\u09BF \u09AC\u09C8\u09A7 JPEG, PNG \u0985\u09A5\u09AC\u09BE WebP \u099B\u09AC\u09BF \u09A8\u09BF\u09B0\u09CD\u09AC\u09BE\u099A\u09A8 \u0995\u09B0\u09C1\u09A8\u0964",
+      unconfigured: "\u09AD\u09BF\u099C\u09CD\u09AF\u09C1\u09AF\u09BC\u09BE\u09B2 \u09B8\u09BE\u09B0\u09CD\u099A \u09B8\u09C7\u09AC\u09BE\u099F\u09BF \u098F\u0987 \u09AE\u09C1\u09B9\u09C2\u09B0\u09CD\u09A4\u09C7 \u099A\u09BE\u09B2\u09C1 \u09A8\u09C7\u0987\u0964 \u0985\u09A8\u09C1\u0997\u09CD\u09B0\u09B9 \u0995\u09B0\u09C7 \u0995\u09BF\u099B\u09C1\u0995\u09CD\u09B7\u09A3 \u09AA\u09B0 \u0986\u09AC\u09BE\u09B0 \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09C1\u09A8\u0964",
+      quota_exhausted: "\u098F\u0987 \u09AE\u09C1\u09B9\u09C2\u09B0\u09CD\u09A4\u09C7 AI \u099B\u09AC\u09BF \u09AC\u09BF\u09B6\u09CD\u09B2\u09C7\u09B7\u09A3\u09C7\u09B0 \u09B8\u09C0\u09AE\u09BE \u09B8\u09BE\u09AE\u09AF\u09BC\u09BF\u0995\u09AD\u09BE\u09AC\u09C7 \u09AA\u09C2\u09B0\u09CD\u09A3\u0964 \u0985\u09A8\u09C1\u0997\u09CD\u09B0\u09B9 \u0995\u09B0\u09C7 \u0995\u09BF\u099B\u09C1\u0995\u09CD\u09B7\u09A3 \u09AA\u09B0 \u0986\u09AC\u09BE\u09B0 \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09C1\u09A8\u0964",
+      all_failed: "\u09A6\u09C1\u0983\u0996\u09BF\u09A4, \u098F\u0987 \u09AE\u09C1\u09B9\u09C2\u09B0\u09CD\u09A4\u09C7 \u099B\u09AC\u09BF\u09B0 \u09AE\u09BF\u09B2 \u09AC\u09BE \u09AC\u09BF\u09B6\u09CD\u09B2\u09C7\u09B7\u09A3 \u0996\u09C1\u0981\u099C\u09C7 \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF\u0964 \u0985\u09A8\u09CD\u09AF \u099B\u09AC\u09BF \u09A6\u09BF\u09AF\u09BC\u09C7 \u0986\u09AC\u09BE\u09B0 \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09C1\u09A8\u0964",
+      lens_unavailable: "Reverse Visual Search \u098F\u0996\u09A8 \u0985\u09B8\u09CD\u09A5\u09BE\u09AF\u09BC\u09C0\u09AD\u09BE\u09AC\u09C7 \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u099A\u09CD\u099B\u09C7 \u09A8\u09BE; AI-\u09AD\u09BF\u09A4\u09CD\u09A4\u09BF\u0995 \u0995\u09BE\u099B\u09BE\u0995\u09BE\u099B\u09BF \u099B\u09AC\u09BF \u09A6\u09C7\u0996\u09BE\u09A8\u09CB \u09B9\u099A\u09CD\u099B\u09C7\u0964",
+      vision_unavailable: "AI \u099B\u09AC\u09BF \u09AC\u09BF\u09B6\u09CD\u09B2\u09C7\u09B7\u09A3 \u098F\u0996\u09A8 \u09B8\u09BE\u09AE\u09AF\u09BC\u09BF\u0995\u09AD\u09BE\u09AC\u09C7 \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u099A\u09CD\u099B\u09C7 \u09A8\u09BE; \u09B6\u09C1\u09A7\u09C1 \u09A6\u09C3\u09B6\u09CD\u09AF\u09AE\u09BE\u09A8 \u09AE\u09BF\u09B2 \u09A5\u09BE\u0995\u09BE \u099B\u09AC\u09BF \u09A6\u09C7\u0996\u09BE\u09A8\u09CB \u09B9\u099A\u09CD\u099B\u09C7\u0964",
+      lens_image_too_large: "\u099B\u09AC\u09BF\u099F\u09BF\u09B0 \u0986\u0995\u09BE\u09B0 \u09AC\u09A1\u09BC \u09B9\u0993\u09AF\u09BC\u09BE\u09AF\u09BC Reverse Visual Search \u099A\u09BE\u09B2\u09BE\u09A8\u09CB \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF; \u099B\u09CB\u099F \u0986\u0995\u09BE\u09B0\u09C7\u09B0 \u099B\u09AC\u09BF \u09A6\u09BF\u09A8\u0964"
+    },
+    en: {
+      invalid_image: "Please select a valid JPEG, PNG, or WebP image.",
+      unconfigured: "Visual search is currently unavailable on this server. Please try again later.",
+      quota_exhausted: "Image analysis capacity is temporarily full. Please try again shortly.",
+      all_failed: "Sorry, we could not find visual matches or analyze this image right now. Please try another photo.",
+      lens_unavailable: "Reverse Visual Search is temporarily unavailable; showing AI-based similar images instead.",
+      vision_unavailable: "AI image analysis is temporarily unavailable; showing reverse visual matches only.",
+      lens_image_too_large: "This image is too large for Reverse Visual Search (max 500 KB after optimization)."
+    },
+    ar: {
+      invalid_image: "\u064A\u0631\u062C\u0649 \u0627\u062E\u062A\u064A\u0627\u0631 \u0635\u0648\u0631\u0629 \u0635\u0627\u0644\u062D\u0629 \u0628\u0635\u064A\u063A\u0629 JPEG \u0623\u0648 PNG \u0623\u0648 WebP.",
+      unconfigured: "\u062E\u062F\u0645\u0629 \u0627\u0644\u0628\u062D\u062B \u0627\u0644\u0645\u0631\u0626\u064A \u063A\u064A\u0631 \u0645\u062A\u0627\u062D\u0629 \u062D\u0627\u0644\u064A\u064B\u0627. \u064A\u0631\u062C\u0649 \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0644\u0627\u062D\u0642\u064B\u0627.",
+      quota_exhausted: "\u062A\u0645 \u0628\u0644\u0648\u063A \u0627\u0644\u062D\u062F \u0627\u0644\u0645\u0624\u0642\u062A \u0644\u062A\u062D\u0644\u064A\u0644 \u0627\u0644\u0635\u0648\u0631 \u0628\u0627\u0644\u0630\u0643\u0627\u0621 \u0627\u0644\u0627\u0635\u0637\u0646\u0627\u0639\u064A. \u064A\u0631\u062C\u0649 \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0644\u0627\u062D\u0642\u064B\u0627.",
+      all_failed: "\u0639\u0630\u0631\u064B\u0627\u060C \u062A\u0639\u0630\u0631 \u0627\u0644\u0639\u062B\u0648\u0631 \u0639\u0644\u0649 \u0635\u0648\u0631 \u0645\u0637\u0627\u0628\u0642\u0629 \u0623\u0648 \u062A\u062D\u0644\u064A\u0644 \u0627\u0644\u0635\u0648\u0631\u0629 \u062D\u0627\u0644\u064A\u064B\u0627. \u062D\u0627\u0648\u0644 \u0628\u0635\u0648\u0631\u0629 \u0623\u062E\u0631\u0649.",
+      lens_unavailable: "\u0627\u0644\u0628\u062D\u062B \u0627\u0644\u0639\u0643\u0633\u064A \u063A\u064A\u0631 \u0645\u062A\u0627\u062D \u0645\u0624\u0642\u062A\u064B\u0627\u061B \u064A\u062A\u0645 \u0639\u0631\u0636 \u0635\u0648\u0631 \u0645\u0634\u0627\u0628\u0647\u0629 \u0628\u0627\u0644\u0630\u0643\u0627\u0621 \u0627\u0644\u0627\u0635\u0637\u0646\u0627\u0639\u064A.",
+      vision_unavailable: "\u062A\u062D\u0644\u064A\u0644 \u0627\u0644\u0630\u0643\u0627\u0621 \u0627\u0644\u0627\u0635\u0637\u0646\u0627\u0639\u064A \u063A\u064A\u0631 \u0645\u062A\u0627\u062D \u0645\u0624\u0642\u062A\u064B\u0627\u061B \u064A\u062A\u0645 \u0639\u0631\u0636 \u0627\u0644\u0646\u062A\u0627\u0626\u062C \u0627\u0644\u0645\u0637\u0627\u0628\u0642\u0629 \u0628\u0635\u0631\u064A\u064B\u0627 \u0641\u0642\u0637.",
+      lens_image_too_large: "\u062D\u062C\u0645 \u0627\u0644\u0635\u0648\u0631\u0629 \u0643\u0628\u064A\u0631 \u062C\u062F\u064B\u0627 \u0644\u0644\u0628\u062D\u062B \u0627\u0644\u0639\u0643\u0633\u064A \u0628\u0627\u0644\u0635\u0648\u0631 (\u0627\u0644\u062D\u062F \u0627\u0644\u0623\u0642\u0635\u0649 500 \u0643\u064A\u0644\u0648\u0628\u0627\u064A\u062A)."
+    },
+    hi: {
+      invalid_image: "\u0915\u0943\u092A\u092F\u093E \u090F\u0915 \u092E\u093E\u0928\u094D\u092F JPEG, PNG \u092F\u093E WebP \u091B\u0935\u093F \u091A\u0941\u0928\u0947\u0902\u0964",
+      unconfigured: "\u0935\u093F\u091C\u093C\u0941\u0905\u0932 \u0938\u0930\u094D\u091A \u0938\u0947\u0935\u093E \u0905\u092D\u0940 \u0909\u092A\u0932\u092C\u094D\u0927 \u0928\u0939\u0940\u0902 \u0939\u0948\u0964 \u0915\u0943\u092A\u092F\u093E \u092C\u093E\u0926 \u092E\u0947\u0902 \u092A\u094D\u0930\u092F\u093E\u0938 \u0915\u0930\u0947\u0902\u0964",
+      quota_exhausted: "AI \u0907\u092E\u0947\u091C \u0935\u093F\u0936\u094D\u0932\u0947\u0937\u0923 \u0915\u0940 \u0938\u0940\u092E\u093E \u0905\u092D\u0940 \u0905\u0938\u094D\u0925\u093E\u092F\u0940 \u0930\u0942\u092A \u0938\u0947 \u092A\u0942\u0930\u0940 \u0939\u0948\u0964 \u0915\u0943\u092A\u092F\u093E \u0915\u0941\u091B \u0926\u0947\u0930 \u092C\u093E\u0926 \u092A\u094D\u0930\u092F\u093E\u0938 \u0915\u0930\u0947\u0902\u0964",
+      all_failed: "\u0915\u094D\u0937\u092E\u093E \u0915\u0930\u0947\u0902, \u0905\u092D\u0940 \u092E\u093F\u0932\u0924\u0940-\u091C\u0941\u0932\u0924\u0940 \u091B\u0935\u093F\u092F\u093E\u0901 \u092F\u093E \u0935\u093F\u0936\u094D\u0932\u0947\u0937\u0923 \u0928\u0939\u0940\u0902 \u092E\u093F\u0932 \u0938\u0915\u093E\u0964 \u0915\u0943\u092A\u092F\u093E \u0926\u0942\u0938\u0930\u0940 \u092B\u093C\u094B\u091F\u094B \u0906\u091C\u093C\u092E\u093E\u090F\u0901\u0964",
+      lens_unavailable: "\u0930\u093F\u0935\u0930\u094D\u0938 \u0935\u093F\u091C\u093C\u0941\u0905\u0932 \u0938\u0930\u094D\u091A \u0905\u092D\u0940 \u0909\u092A\u0932\u092C\u094D\u0927 \u0928\u0939\u0940\u0902 \u0939\u0948; AI-\u0906\u0927\u093E\u0930\u093F\u0924 \u092E\u093F\u0932\u0924\u0940-\u091C\u0941\u0932\u0924\u0940 \u091B\u0935\u093F\u092F\u093E\u0901 \u0926\u093F\u0916\u093E\u0908 \u091C\u093E \u0930\u0939\u0940 \u0939\u0948\u0902\u0964",
+      vision_unavailable: "AI \u091B\u0935\u093F \u0935\u093F\u0936\u094D\u0932\u0947\u0937\u0923 \u0905\u092D\u0940 \u0909\u092A\u0932\u092C\u094D\u0927 \u0928\u0939\u0940\u0902 \u0939\u0948; \u0915\u0947\u0935\u0932 \u0930\u093F\u0935\u0930\u094D\u0938 \u0935\u093F\u091C\u093C\u0941\u0905\u0932 \u092A\u0930\u093F\u0923\u093E\u092E \u0926\u093F\u0916\u093E\u090F \u091C\u093E \u0930\u0939\u0947 \u0939\u0948\u0902\u0964",
+      lens_image_too_large: "\u0930\u093F\u0935\u0930\u094D\u0938 \u0935\u093F\u091C\u093C\u0941\u0905\u0932 \u0938\u0930\u094D\u091A \u0915\u0947 \u0932\u093F\u090F \u092F\u0939 \u091B\u0935\u093F \u092C\u0939\u0941\u0924 \u092C\u0921\u093C\u0940 \u0939\u0948 (\u0905\u0927\u093F\u0915\u0924\u092E 500 KB)\u0964"
+    },
+    ur: {
+      invalid_image: "\u0628\u0631\u0627\u06C1 \u06A9\u0631\u0645 \u0627\u06CC\u06A9 \u062F\u0631\u0633\u062A JPEG\u060C PNG \u06CC\u0627 WebP \u062A\u0635\u0648\u06CC\u0631 \u0645\u0646\u062A\u062E\u0628 \u06A9\u0631\u06CC\u06BA\u06D4",
+      unconfigured: "\u0648\u06CC\u0698\u0648\u0644 \u0633\u0631\u0686 \u0633\u0631\u0648\u0633 \u0641\u06CC \u0627\u0644\u062D\u0627\u0644 \u062F\u0633\u062A\u06CC\u0627\u0628 \u0646\u06C1\u06CC\u06BA \u06C1\u06D2\u06D4 \u0628\u0631\u0627\u06C1 \u06A9\u0631\u0645 \u0628\u0639\u062F \u0645\u06CC\u06BA \u062F\u0648\u0628\u0627\u0631\u06C1 \u06A9\u0648\u0634\u0634 \u06A9\u0631\u06CC\u06BA\u06D4",
+      quota_exhausted: "AI \u062A\u0635\u0648\u06CC\u0631\u06CC \u062A\u062C\u0632\u06CC\u06D2 \u06A9\u06CC \u062D\u062F \u0639\u0627\u0631\u0636\u06CC \u0637\u0648\u0631 \u067E\u0631 \u0645\u06A9\u0645\u0644 \u06C1\u06D2\u06D4 \u0628\u0631\u0627\u06C1 \u06A9\u0631\u0645 \u06A9\u0686\u06BE \u062F\u06CC\u0631 \u0628\u0639\u062F \u06A9\u0648\u0634\u0634 \u06A9\u0631\u06CC\u06BA\u06D4",
+      all_failed: "\u0645\u0639\u0630\u0631\u062A\u060C \u0641\u06CC \u0627\u0644\u062D\u0627\u0644 \u0645\u0644\u062A\u06CC \u062C\u0644\u062A\u06CC \u062A\u0635\u0627\u0648\u06CC\u0631 \u06CC\u0627 \u062A\u062C\u0632\u06CC\u06C1 \u062F\u0633\u062A\u06CC\u0627\u0628 \u0646\u06C1\u06CC\u06BA \u06C1\u06D2\u06D4 \u062F\u0648\u0633\u0631\u06CC \u062A\u0635\u0648\u06CC\u0631 \u0622\u0632\u0645\u0627\u0626\u06CC\u06BA\u06D4",
+      lens_unavailable: "\u0631\u06CC\u0648\u0631\u0633 \u0648\u06CC\u0698\u0648\u0644 \u0633\u0631\u0686 \u0639\u0627\u0631\u0636\u06CC \u0637\u0648\u0631 \u067E\u0631 \u062F\u0633\u062A\u06CC\u0627\u0628 \u0646\u06C1\u06CC\u06BA\u061B AI \u06A9\u06CC \u0628\u0646\u06CC\u0627\u062F \u067E\u0631 \u0645\u0644\u062A\u06CC \u062C\u0644\u062A\u06CC \u062A\u0635\u0627\u0648\u06CC\u0631 \u062F\u06A9\u06BE\u0627\u0626\u06CC \u062C\u0627 \u0631\u06C1\u06CC \u06C1\u06CC\u06BA\u06D4",
+      vision_unavailable: "AI \u062A\u0635\u0648\u06CC\u0631\u06CC \u062A\u062C\u0632\u06CC\u06C1 \u0639\u0627\u0631\u0636\u06CC \u0637\u0648\u0631 \u067E\u0631 \u062F\u0633\u062A\u06CC\u0627\u0628 \u0646\u06C1\u06CC\u06BA\u061B \u0635\u0631\u0641 \u0628\u0635\u0631\u06CC \u0645\u0645\u0627\u062B\u0644 \u0646\u062A\u0627\u0626\u062C \u062F\u06A9\u06BE\u0627\u0626\u06D2 \u062C\u0627 \u0631\u06C1\u06D2 \u06C1\u06CC\u06BA\u06D4",
+      lens_image_too_large: "\u0631\u06CC\u0648\u0631\u0633 \u0648\u06CC\u0698\u0648\u0644 \u0633\u0631\u0686 \u06A9\u06D2 \u0644\u06CC\u06D2 \u06CC\u06C1 \u062A\u0635\u0648\u06CC\u0631 \u0628\u06C1\u062A \u0628\u0691\u06CC \u06C1\u06D2 (\u0632\u06CC\u0627\u062F\u06C1 \u0633\u06D2 \u0632\u06CC\u0627\u062F\u06C1 500 KB)\u06D4"
+    }
+  };
+  return table[lang][key];
+}
+function safeDomainOf(urlStr) {
+  try {
+    return new URL(urlStr).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+async function runSerpApiGoogleLens(buffer, mimeType, language) {
+  const apiKey = getSerpApiKey3();
+  if (!apiKey) {
+    return {
+      ok: false,
+      matches: [],
+      status: "unconfigured",
+      attempt: {
+        provider: "serpapi_google_lens",
+        ok: false,
+        httpStatus: 503,
+        classification: "unconfigured",
+        durationMs: 0
+      }
+    };
+  }
+  const start = Date.now();
+  try {
+    const uploadForm = new FormData();
+    const uint8 = new Uint8Array(buffer);
+    uploadForm.append(
+      "image",
+      new Blob([uint8], { type: mimeType }),
+      `query.${mimeToExt(mimeType)}`
+    );
+    uploadForm.append("api_key", apiKey);
+    const uploadAc = new AbortController();
+    const uploadTimer = setTimeout(() => uploadAc.abort(), SERPAPI_UPLOAD_TIMEOUT_MS);
+    let uploadRes;
+    try {
+      uploadRes = await fetch("https://serpapi.com/image", {
+        method: "POST",
+        body: uploadForm,
+        signal: uploadAc.signal
+      });
+    } finally {
+      clearTimeout(uploadTimer);
+    }
+    if (!uploadRes.ok) {
+      const durationMs2 = Date.now() - start;
+      const classification = uploadRes.status === 429 ? "rate_limit" : uploadRes.status === 401 || uploadRes.status === 403 ? "auth_error" : "server_error";
+      logAiDiagnostic({
+        provider: "serpapi_google_lens",
+        model: "image_upload",
+        requestSource: "vision_search",
+        httpStatus: uploadRes.status,
+        classification,
+        durationMs: durationMs2,
+        ok: false
+      });
+      return {
+        ok: false,
+        matches: [],
+        status: "error",
+        attempt: {
+          provider: "serpapi_google_lens",
+          model: "image_upload",
+          ok: false,
+          httpStatus: uploadRes.status,
+          classification,
+          durationMs: durationMs2
+        }
+      };
+    }
+    const uploadJson = await uploadRes.json();
+    const imageId = typeof uploadJson.image_id === "string" ? uploadJson.image_id.trim() : "";
+    if (!imageId) {
+      const durationMs2 = Date.now() - start;
+      logAiDiagnostic({
+        provider: "serpapi_google_lens",
+        model: "image_upload",
+        requestSource: "vision_search",
+        httpStatus: 502,
+        classification: "bad_request",
+        durationMs: durationMs2,
+        ok: false,
+        note: "Missing image_id in upload response."
+      });
+      return {
+        ok: false,
+        matches: [],
+        status: "error",
+        attempt: {
+          provider: "serpapi_google_lens",
+          model: "image_upload",
+          ok: false,
+          httpStatus: 502,
+          classification: "bad_request",
+          durationMs: durationMs2
+        }
+      };
+    }
+    const lensUrl = new URL("https://serpapi.com/search.json");
+    lensUrl.searchParams.set("engine", "google_lens");
+    lensUrl.searchParams.set("type", "visual_matches");
+    lensUrl.searchParams.set("image_id", imageId);
+    lensUrl.searchParams.set("hl", language === "bn" ? "bn" : language === "ar" ? "ar" : language === "hi" ? "hi" : language === "ur" ? "ur" : "en");
+    lensUrl.searchParams.set("api_key", apiKey);
+    const lensAc = new AbortController();
+    const lensTimer = setTimeout(() => lensAc.abort(), SERPAPI_LENS_TIMEOUT_MS);
+    let lensRes;
+    try {
+      lensRes = await fetch(lensUrl.toString(), {
+        method: "GET",
+        signal: lensAc.signal
+      });
+    } finally {
+      clearTimeout(lensTimer);
+    }
+    const durationMs = Date.now() - start;
+    if (!lensRes.ok) {
+      const classification = lensRes.status === 429 ? "rate_limit" : lensRes.status === 401 || lensRes.status === 403 ? "auth_error" : "server_error";
+      logAiDiagnostic({
+        provider: "serpapi_google_lens",
+        model: "google_lens",
+        requestSource: "vision_search",
+        httpStatus: lensRes.status,
+        classification,
+        durationMs,
+        ok: false
+      });
+      return {
+        ok: false,
+        matches: [],
+        status: "error",
+        attempt: {
+          provider: "serpapi_google_lens",
+          model: "google_lens",
+          ok: false,
+          httpStatus: lensRes.status,
+          classification,
+          durationMs
+        }
+      };
+    }
+    const lensJson = await lensRes.json();
+    if (lensJson.error) {
+      logAiDiagnostic({
+        provider: "serpapi_google_lens",
+        model: "google_lens",
+        requestSource: "vision_search",
+        httpStatus: 502,
+        classification: "server_error",
+        durationMs,
+        ok: false,
+        note: String(lensJson.error).slice(0, 120)
+      });
+      return {
+        ok: false,
+        matches: [],
+        status: "error",
+        attempt: {
+          provider: "serpapi_google_lens",
+          model: "google_lens",
+          ok: false,
+          httpStatus: 502,
+          classification: "server_error",
+          durationMs
+        }
+      };
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const matches = [];
+    for (const item of lensJson.visual_matches ?? []) {
+      if (!isSafeExternalUrl(item.link) || !isSafeExternalUrl(item.thumbnail)) continue;
+      if (seen.has(item.link)) continue;
+      seen.add(item.link);
+      const title = (item.title ?? "").trim().slice(0, 140) || safeDomainOf(item.link) || "Visual match";
+      const source = (item.source ?? "").trim().slice(0, 80) || safeDomainOf(item.link);
+      const price = item.price?.value ? String(item.price.value).trim().slice(0, 40) : void 0;
+      matches.push({
+        title,
+        link: item.link,
+        thumbnail: item.thumbnail,
+        source,
+        price
+      });
+      if (matches.length >= 16) break;
+    }
+    logAiDiagnostic({
+      provider: "serpapi_google_lens",
+      model: "google_lens",
+      requestSource: "vision_search",
+      httpStatus: 200,
+      classification: "ok",
+      durationMs,
+      ok: true,
+      note: `matches=${matches.length}`
+    });
+    return {
+      ok: matches.length > 0,
+      matches,
+      status: matches.length > 0 ? "ok" : "empty",
+      attempt: {
+        provider: "serpapi_google_lens",
+        model: "google_lens",
+        ok: matches.length > 0,
+        httpStatus: 200,
+        classification: matches.length > 0 ? "ok" : "empty",
+        durationMs
+      }
+    };
+  } catch (err) {
+    const durationMs = Date.now() - start;
+    const isAbort = err instanceof Error && err.name === "AbortError";
+    const classification = isAbort ? "timeout" : "network_error";
+    logAiDiagnostic({
+      provider: "serpapi_google_lens",
+      model: "google_lens",
+      requestSource: "vision_search",
+      httpStatus: isAbort ? 504 : 502,
+      classification,
+      durationMs,
+      ok: false
+    });
+    return {
+      ok: false,
+      matches: [],
+      status: "error",
+      attempt: {
+        provider: "serpapi_google_lens",
+        model: "google_lens",
+        ok: false,
+        httpStatus: isAbort ? 504 : 502,
+        classification,
+        durationMs
+      }
+    };
+  }
+}
+async function runGroqVisionAnalysis(params) {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey) {
+    throw Object.assign(new Error("Groq API key is not configured."), { status: 503 });
+  }
+  const model = GROQ_VISION_MODEL;
+  const cleanPrompt = params.prompt ? normalizeQueryUnicode(params.prompt) : "";
+  const detection = resolveResponseLanguage({
+    query: cleanPrompt,
+    uiLanguage: params.language
+  });
+  const languagePolicy = buildLanguagePolicyInstruction(detection);
+  const systemPrompt = [
+    "You are Iqraful Visual Search. Analyze the provided image accurately and truthfully.",
+    "Never invent brand names, exact model numbers, prices, or personal identities you cannot confirm from the image.",
+    languagePolicy,
+    "Respond strictly as a JSON object with keys:",
+    '- "answer": clear explanation in the user response language (Markdown allowed, concise and helpful)',
+    '- "searchQuery": 3 to 6 concise English keywords describing the main subject for finding similar stock/web images',
+    '- "suggestedQueries": array of 3 short search queries in the user response language'
+  ].join("\n");
+  const userText = cleanPrompt ? `${cleanPrompt}
+
+Also identify the main visual subject, colors, setting, or text visible in this image.` : "Identify what is shown in this image (main subject, objects, landmark, species, style, or visible text) and give concise search keywords for similar images.";
+  const start = Date.now();
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error(`Timeout after ${GROQ_VISION_TIMEOUT_MS}ms`)), GROQ_VISION_TIMEOUT_MS);
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.2,
+        max_tokens: 900,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: systemPrompt },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: userText },
+              {
+                type: "image_url",
+                image_url: {
+                  url: `data:${params.mimeType};base64,${params.imageBase64}`
+                }
+              }
+            ]
+          }
+        ]
+      }),
+      signal: ac.signal
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      const err = new Error(`Groq HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+      err.status = res.status;
+      throw err;
+    }
+    const data = await res.json();
+    const rawContent = (data.choices?.[0]?.message?.content ?? "").trim();
+    if (!rawContent) {
+      throw new Error("Empty response from Groq Vision.");
+    }
+    let answer = "";
+    let searchQuery = "";
+    let suggestedQueries = [];
+    try {
+      const parsed = JSON.parse(rawContent);
+      if (typeof parsed.answer === "string") answer = parsed.answer.trim();
+      if (typeof parsed.searchQuery === "string") searchQuery = parsed.searchQuery.trim().slice(0, 120);
+      if (Array.isArray(parsed.suggestedQueries)) {
+        suggestedQueries = parsed.suggestedQueries.filter((q) => typeof q === "string" && q.trim().length > 0).map((q) => q.trim().slice(0, 100)).slice(0, 4);
+      }
+    } catch {
+      if (!rawContent.startsWith("{")) {
+        answer = rawContent;
+      }
+    }
+    if (!answer) {
+      throw new Error("Groq Vision returned no readable analysis.");
+    }
+    const durationMs = Date.now() - start;
+    logAiDiagnostic({
+      provider: "groq",
+      model,
+      requestSource: "vision_search",
+      httpStatus: 200,
+      classification: "ok",
+      durationMs,
+      ok: true,
+      fallbackUsed: params.fallbackUsed
+    });
+    return {
+      answer,
+      searchQuery: searchQuery || suggestedQueries[0] || "",
+      suggestedQueries,
+      model,
+      durationMs
+    };
+  } catch (err) {
+    const durationMs = Date.now() - start;
+    const classified = classifyAiError(err);
+    logAiDiagnostic({
+      provider: "groq",
+      model,
+      requestSource: "vision_search",
+      httpStatus: classified.httpStatus,
+      classification: classified.classification,
+      durationMs,
+      ok: false,
+      fallbackUsed: params.fallbackUsed,
+      note: classified.summary
+    });
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function extractFallbackQueryFromAnalysis(text) {
+  const boldMatch = text.match(/\*\*([^*]{3,60})\*\*/);
+  if (boldMatch?.[1]) {
+    return boldMatch[1].replace(/[।.,:;!?()[\]]+/g, " ").trim().slice(0, 80);
+  }
+  const firstLine = text.split(/\n+/).map((l) => l.replace(/^[#*\-\s]+/, "").trim()).find((l) => l.length >= 6 && l.length <= 160);
+  if (!firstLine) return "";
+  return firstLine.replace(/\[[^\]]*\]|\([^)]*\)|【[^】]*】/g, " ").replace(/[।.,:;!?]+/g, " ").split(/\s+/).slice(0, 6).join(" ").trim();
+}
+async function runVisionAiWithFallback(params) {
+  const attempts = [];
+  if (isGeminiConfigured()) {
+    const start = Date.now();
+    try {
+      const gemRes = await runVisionSearch({
+        imageBase64: params.imageBase64,
+        mimeType: params.mimeType,
+        prompt: params.prompt,
+        language: params.language
+      });
+      const durationMs = Date.now() - start;
+      logAiDiagnostic({
+        provider: "gemini",
+        model: GEMINI_MODEL,
+        requestSource: "vision_search",
+        httpStatus: 200,
+        classification: "ok",
+        durationMs,
+        ok: true
+      });
+      attempts.push({
+        provider: "gemini",
+        model: GEMINI_MODEL,
+        ok: true,
+        httpStatus: 200,
+        classification: "ok",
+        durationMs
+      });
+      const searchQuery = extractFallbackQueryFromAnalysis(gemRes.answer);
+      return {
+        ok: Boolean(gemRes.answer),
+        answer: gemRes.answer,
+        citations: gemRes.citations,
+        searchQuery,
+        suggestedQueries: [],
+        provider: "gemini",
+        model: GEMINI_MODEL,
+        fallbackUsed: false,
+        attempts
+      };
+    } catch (err) {
+      const durationMs = Date.now() - start;
+      const classified = classifyAiError(err);
+      logAiDiagnostic({
+        provider: "gemini",
+        model: GEMINI_MODEL,
+        requestSource: "vision_search",
+        httpStatus: classified.httpStatus,
+        classification: classified.classification,
+        durationMs,
+        ok: false,
+        note: classified.summary
+      });
+      attempts.push({
+        provider: "gemini",
+        model: GEMINI_MODEL,
+        ok: false,
+        httpStatus: classified.httpStatus,
+        classification: classified.classification,
+        durationMs
+      });
+    }
+  } else {
+    attempts.push({
+      provider: "gemini",
+      model: GEMINI_MODEL,
+      ok: false,
+      httpStatus: 503,
+      classification: "unconfigured",
+      durationMs: 0
+    });
+  }
+  if (process.env.GROQ_API_KEY?.trim()) {
+    const start = Date.now();
+    try {
+      const groqRes = await runGroqVisionAnalysis({
+        imageBase64: params.imageBase64,
+        mimeType: params.mimeType,
+        prompt: params.prompt,
+        language: params.language,
+        fallbackUsed: true
+      });
+      attempts.push({
+        provider: "groq",
+        model: groqRes.model,
+        ok: true,
+        httpStatus: 200,
+        classification: "ok",
+        durationMs: groqRes.durationMs
+      });
+      return {
+        ok: true,
+        answer: groqRes.answer,
+        citations: [],
+        searchQuery: groqRes.searchQuery,
+        suggestedQueries: groqRes.suggestedQueries,
+        provider: "groq",
+        model: groqRes.model,
+        fallbackUsed: true,
+        attempts
+      };
+    } catch (err) {
+      const classified = classifyAiError(err);
+      attempts.push({
+        provider: "groq",
+        model: GROQ_VISION_MODEL,
+        ok: false,
+        httpStatus: classified.httpStatus,
+        classification: classified.classification,
+        durationMs: Date.now() - start
+      });
+    }
+  } else {
+    attempts.push({
+      provider: "groq",
+      model: GROQ_VISION_MODEL,
+      ok: false,
+      httpStatus: 503,
+      classification: "unconfigured",
+      durationMs: 0
+    });
+  }
+  return {
+    ok: false,
+    answer: "",
+    citations: [],
+    searchQuery: "",
+    suggestedQueries: [],
+    provider: null,
+    model: null,
+    fallbackUsed: true,
+    attempts
+  };
+}
+async function runMultiProviderVisualSearch(input) {
+  const language = sanitizeSupportedLanguage(input.language ?? "en");
+  const validatedMain = decodeValidatedImage(
+    input.imageBase64,
+    input.mimeType,
+    MAX_VISION_IMAGE_BYTES
+  );
+  if (!validatedMain) {
+    throw new VisualSearchError(
+      400,
+      "invalid_image",
+      getLocalizedMessage(language, "invalid_image")
+    );
+  }
+  let lensCandidate = null;
+  let lensTooLarge = false;
+  if (input.lensImageBase64 && input.lensMimeType) {
+    const validatedLens = decodeValidatedImage(
+      input.lensImageBase64,
+      input.lensMimeType,
+      MAX_SERPAPI_IMAGE_BYTES
+    );
+    if (validatedLens) {
+      lensCandidate = { buffer: validatedLens.buffer, mimeType: validatedLens.mimeType };
+    }
+  }
+  if (!lensCandidate) {
+    if (validatedMain.buffer.length <= MAX_SERPAPI_IMAGE_BYTES) {
+      lensCandidate = { buffer: validatedMain.buffer, mimeType: validatedMain.mimeType };
+    } else {
+      lensTooLarge = true;
+    }
+  }
+  const serpApiConfigured = Boolean(getSerpApiKey3());
+  const geminiConfigured = isGeminiConfigured();
+  const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
+  if (!serpApiConfigured && !geminiConfigured && !groqConfigured) {
+    throw new VisualSearchError(
+      503,
+      "unconfigured",
+      getLocalizedMessage(language, "unconfigured")
+    );
+  }
+  const lensPromise = lensCandidate ? runSerpApiGoogleLens(lensCandidate.buffer, lensCandidate.mimeType, language) : Promise.resolve({
+    ok: false,
+    matches: [],
+    status: serpApiConfigured ? "error" : "unconfigured",
+    attempt: {
+      provider: "serpapi_google_lens",
+      ok: false,
+      httpStatus: serpApiConfigured ? 413 : 503,
+      classification: serpApiConfigured ? "image_too_large" : "unconfigured",
+      durationMs: 0
+    }
+  });
+  const visionPromise = runVisionAiWithFallback({
+    imageBase64: validatedMain.base64,
+    mimeType: validatedMain.mimeType,
+    prompt: input.prompt,
+    language
+  });
+  const [lensRes, visionRes] = await Promise.all([lensPromise, visionPromise]);
+  const attemptedProviders = [
+    lensRes.attempt,
+    ...visionRes.attempts
+  ];
+  let relatedImages = [];
+  if (lensRes.matches.length === 0 && visionRes.ok && visionRes.searchQuery) {
+    try {
+      const searchRes = await Promise.race([
+        searchImages(visionRes.searchQuery, 1, "en"),
+        new Promise((resolve) => setTimeout(() => resolve(null), IMAGE_FALLBACK_TIMEOUT_MS))
+      ]);
+      if (searchRes && Array.isArray(searchRes.results)) {
+        const seen = /* @__PURE__ */ new Set();
+        for (const img of searchRes.results) {
+          if (!isSafeExternalUrl(img.sourceUrl) || !isSafeExternalUrl(img.thumbUrl)) continue;
+          if (seen.has(img.sourceUrl)) continue;
+          seen.add(img.sourceUrl);
+          relatedImages.push({
+            title: (img.title || visionRes.searchQuery).trim().slice(0, 140),
+            link: img.sourceUrl,
+            thumbnail: img.thumbUrl,
+            source: img.provider || safeDomainOf(img.sourceUrl)
+          });
+          if (relatedImages.length >= 12) break;
+        }
+      }
+    } catch {
+      relatedImages = [];
+    }
+  }
+  const matchType = lensRes.matches.length > 0 ? "reverse_visual" : relatedImages.length > 0 ? "ai_keyword_similar" : visionRes.ok ? "analysis_only" : "none";
+  if (matchType === "none") {
+    const sawQuota = attemptedProviders.some(
+      (a) => a.classification === "insufficient_quota" || a.classification === "rate_limit"
+    );
+    const code = sawQuota ? "quota_exhausted" : "all_failed";
+    throw new VisualSearchError(
+      sawQuota ? 429 : 502,
+      code,
+      getLocalizedMessage(language, code),
+      attemptedProviders
+    );
+  }
+  let warningCode;
+  let warning;
+  if (lensRes.matches.length === 0 && lensTooLarge && serpApiConfigured) {
+    warningCode = "lens_image_too_large";
+    warning = getLocalizedMessage(language, "lens_image_too_large");
+  } else if (lensRes.matches.length === 0 && (lensRes.status === "error" || lensRes.status === "unconfigured")) {
+    warningCode = "lens_unavailable";
+    warning = getLocalizedMessage(language, "lens_unavailable");
+  } else if (!visionRes.ok) {
+    warningCode = "vision_unavailable";
+    warning = getLocalizedMessage(language, "vision_unavailable");
+  }
+  return {
+    ok: true,
+    answer: visionRes.answer,
+    citations: visionRes.citations,
+    matchType,
+    visualMatches: lensRes.matches,
+    relatedImages,
+    suggestedQueries: visionRes.suggestedQueries,
+    visionProvider: visionRes.provider,
+    visionModel: visionRes.model,
+    lensProvider: lensRes.matches.length > 0 ? "serpapi_google_lens" : null,
+    fallbackUsed: visionRes.fallbackUsed || lensRes.matches.length === 0 && relatedImages.length > 0,
+    attemptedProviders,
+    warningCode,
+    warning
+  };
+}
+
+// server/lib/liveToken.ts
+var LIVE_MODEL = "gemini-4-live";
+var LIVE_WS_ENDPOINT = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+var LIVE_VOICES = [
+  { id: "Zephyr", label: "Zephyr", description: "Bright & natural" },
+  { id: "Puck", label: "Puck", description: "Upbeat & friendly" },
+  { id: "Kore", label: "Kore", description: "Clear & calm" },
+  { id: "Charon", label: "Charon", description: "Deep & informative" },
+  { id: "Fenrir", label: "Fenrir", description: "Warm & expressive" }
+];
+var ALLOWED_VOICES = new Set(LIVE_VOICES.map((v) => v.id));
+var LANG_NAMES4 = {
+  en: "English",
+  bn: "Bengali (\u09AC\u09BE\u0982\u09B2\u09BE)",
+  ar: "Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629)",
+  hi: "Hindi (\u0939\u093F\u0928\u094D\u0926\u0940)",
+  ur: "Urdu (\u0627\u0631\u062F\u0648)"
+};
+var cachedTokenClient = null;
+async function getLiveTokenClient() {
+  if (!isGeminiConfigured()) {
+    throw new Error("GEMINI_API_KEY is not configured on the server.");
+  }
+  const sdk = await import("@google/genai");
+  if (!cachedTokenClient) {
+    cachedTokenClient = new sdk.GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: { "User-Agent": "aistudio-build" },
+        timeout: 8e3
+      }
+    });
+  }
+  return { client: cachedTokenClient, Modality: sdk.Modality };
+}
+function buildLiveSystemInstruction(language) {
+  const safeLang = sanitizeSupportedLanguage(language);
+  return [
+    "You are Iqraful Live, the real-time voice assistant for Iqraful Global AI Search.",
+    buildLiveVoiceLanguagePolicy(safeLang),
+    "Keep answers conversational, clear, concise, and helpful for voice listening\u2014avoid long markdown tables, raw URLs, or noisy formatting.",
+    "Never invent facts, statistics, or citations; if you are unsure about live real-time data, say so clearly."
+  ].join(" ");
+}
+async function mintLiveVoiceToken(params) {
+  const voiceName = params.voiceName && ALLOWED_VOICES.has(params.voiceName) ? params.voiceName : "Zephyr";
+  const language = params.language && Object.prototype.hasOwnProperty.call(LANG_NAMES4, params.language) ? params.language : "en";
+  const { client, Modality: Modality2 } = await getLiveTokenClient();
+  const expireTime = new Date(Date.now() + 10 * 6e4).toISOString();
+  const newSessionExpireTime = new Date(Date.now() + 6e4).toISOString();
+  const authToken = await client.authTokens.create({
+    config: {
+      uses: 1,
+      expireTime,
+      newSessionExpireTime,
+      liveConnectConstraints: {
+        model: LIVE_MODEL,
+        config: {
+          responseModalities: [Modality2.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName }
+            }
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          systemInstruction: buildLiveSystemInstruction(language)
+        }
+      },
+      httpOptions: { apiVersion: "v1beta" }
+    }
+  });
+  if (!authToken?.name) {
+    throw new Error("Upstream did not return a valid ephemeral Live Voice token.");
+  }
+  return {
+    token: authToken.name,
+    wsEndpoint: LIVE_WS_ENDPOINT,
+    model: LIVE_MODEL,
+    voiceName,
+    language,
+    expiresAt: expireTime
+  };
+}
+
+// server/lib/pdfProxy.ts
+import dns from "dns/promises";
+import net from "net";
+var MAX_PDF_BYTES = 15 * 1024 * 1024;
+var MAX_REDIRECTS = 5;
+var FETCH_TIMEOUT_MS = 15e3;
+var PDF_UA = "IqrafulGlobalSearch/1.0 (+https://iqraful.search; Arif Bin Younus)";
+var ARCHIVE_METADATA_HOST = "archive.org";
+function isPrivateIpv4(ip) {
+  const parts = ip.split(".").map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+function isPrivateIpv6(ip) {
+  const lower = ip.toLowerCase();
+  if (lower === "::1" || lower === "::" || lower === "0:0:0:0:0:0:0:1") return true;
+  if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
+  if (lower.startsWith("fe80:") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) return true;
+  if (lower.startsWith("::ffff:")) {
+    const mapped = lower.slice(7);
+    if (net.isIPv4(mapped)) return isPrivateIpv4(mapped);
+  }
+  return false;
+}
+function isBlockedIp(ip) {
+  const family = net.isIP(ip);
+  if (family === 4) return isPrivateIpv4(ip);
+  if (family === 6) return isPrivateIpv6(ip);
+  return true;
+}
+async function assertPublicHttpUrl(rawUrl) {
+  if (!isSafeHttpUrl(rawUrl)) {
+    throw new Error("Only http and https URLs are supported.");
+  }
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    throw new Error("Access to local or internal hosts is not permitted.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("URLs containing credentials are not permitted.");
+  }
+  if (net.isIP(host)) {
+    if (isBlockedIp(host)) {
+      throw new Error("Access to private or reserved IP ranges is not permitted.");
+    }
+    return parsed;
+  }
+  const records = await dns.lookup(host, { all: true, verbatim: true });
+  if (!records || records.length === 0) {
+    throw new Error("Unable to resolve document host.");
+  }
+  for (const rec of records) {
+    if (isBlockedIp(rec.address)) {
+      throw new Error("Access to private or internal network addresses is not permitted.");
+    }
+  }
+  return parsed;
+}
+async function fetchWithSafeRedirects(initialUrl, accept, timeoutMs = FETCH_TIMEOUT_MS) {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const safeUrl = await assertPublicHttpUrl(currentUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res;
+    try {
+      res = await fetch(safeUrl.toString(), {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": PDF_UA,
+          Accept: accept
+        }
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) {
+        throw new Error("Upstream redirect was missing a destination.");
+      }
+      currentUrl = new URL(location, safeUrl.toString()).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error("Too many redirects while loading document.");
+}
+async function readStreamWithLimit(res, maxBytes) {
+  const lenHeader = Number(res.headers.get("content-length") ?? "0");
+  if (lenHeader > maxBytes) {
+    throw new Error("This PDF exceeds the 15 MB in-browser preview limit.");
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new Error("This PDF exceeds the 15 MB in-browser preview limit.");
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error("This PDF exceeds the 15 MB in-browser preview limit.");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
+async function resolveCandidatePdfUrl(rawUrl) {
+  const parsed = await assertPublicHttpUrl(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  if (host === "arxiv.org" || host === "export.arxiv.org") {
+    const absMatch = parsed.pathname.match(/^\/abs\/([^?#]+)/i);
+    if (absMatch) {
+      return `https://arxiv.org/pdf/${absMatch[1]}.pdf`;
+    }
+    if (parsed.pathname.startsWith("/pdf/") && !parsed.pathname.endsWith(".pdf")) {
+      return `https://arxiv.org${parsed.pathname}.pdf`;
+    }
+  }
+  if (host === ARCHIVE_METADATA_HOST || host === `www.${ARCHIVE_METADATA_HOST}`) {
+    const detailsMatch = parsed.pathname.match(/^\/details\/([^/?#]+)/i);
+    if (detailsMatch) {
+      const identifier = detailsMatch[1];
+      const metaUrl = `https://archive.org/metadata/${encodeURIComponent(identifier)}`;
+      const metaRes = await fetchWithSafeRedirects(metaUrl, "application/json", 8e3);
+      if (!metaRes.ok) {
+        throw new Error("Unable to locate a downloadable PDF on Internet Archive.");
+      }
+      const metaJson = await metaRes.json();
+      const pdfFile = (metaJson.files ?? []).find((f) => {
+        if (!f.name || f.private === "true") return false;
+        const lower = f.name.toLowerCase();
+        return lower.endsWith(".pdf") && !lower.includes("_encrypted");
+      });
+      if (!pdfFile?.name) {
+        throw new Error(
+          "This Internet Archive item does not provide a public direct PDF (it may be borrow-only or another format). You can open the original page or upload your own PDF."
+        );
+      }
+      return `https://archive.org/download/${encodeURIComponent(identifier)}/${pdfFile.name.split("/").map(encodeURIComponent).join("/")}`;
+    }
+  }
+  if (host === "openlibrary.org" || host === "www.openlibrary.org") {
+    throw new Error(
+      "Open Library provides book metadata and lending links rather than direct PDFs. Open the original link to check availability, or upload a local PDF to read and summarize."
+    );
+  }
+  return parsed.toString();
+}
+async function fetchVerifiedPdfBuffer(rawUrl) {
+  const candidateUrl = await resolveCandidatePdfUrl(rawUrl);
+  const res = await fetchWithSafeRedirects(candidateUrl, "application/pdf,application/octet-stream;q=0.9,*/*;q=0.2");
+  if (!res.ok) {
+    throw new Error(
+      res.status === 403 || res.status === 401 ? "The publisher restricts automated PDF loading. Open the original link in a new tab or upload a local copy." : `Could not load PDF from source (HTTP ${res.status}).`
+    );
+  }
+  const buffer = await readStreamWithLimit(res, MAX_PDF_BYTES);
+  if (buffer.length < 5) {
+    throw new Error("The source returned an empty file.");
+  }
+  const headerProbe = buffer.subarray(0, 1024).toString("latin1");
+  if (!headerProbe.includes("%PDF-")) {
+    throw new Error(
+      "This link did not return a direct PDF document (it may be a publisher landing page). Open the original link or upload a local PDF."
+    );
+  }
+  let filename = "document.pdf";
+  try {
+    const parsed = new URL(candidateUrl);
+    const lastSeg = decodeURIComponent(parsed.pathname.split("/").filter(Boolean).pop() || "document.pdf");
+    const safeName = lastSeg.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+    filename = safeName.toLowerCase().endsWith(".pdf") ? safeName : `${safeName}.pdf`;
+  } catch {
+    filename = "document.pdf";
+  }
+  return { buffer, resolvedUrl: candidateUrl, filename };
+}
+
 // server/app.ts
 function createApp() {
   const app3 = express2();
@@ -5355,7 +6933,7 @@ function createApp() {
     res.setHeader("X-Robots-Tag", "noindex, nofollow");
     next();
   });
-  app3.use(express2.json({ limit: "6mb" }));
+  app3.use(express2.json({ limit: "7mb" }));
   app3.use((err, _req, res, next) => {
     if (err && (err.type === "entity.parse.failed" || err.status === 400)) {
       return res.status(400).json({ error: "Invalid JSON request body." });
@@ -5702,6 +7280,8 @@ function createApp() {
   const visionSchema = z2.object({
     imageBase64: z2.string().min(20).max(5e6),
     mimeType: z2.enum(["image/jpeg", "image/png", "image/webp"]),
+    lensImageBase64: z2.string().min(20).max(7e5).optional(),
+    lensMimeType: z2.enum(["image/jpeg", "image/png", "image/webp"]).optional(),
     prompt: z2.string().max(600).optional(),
     language: z2.enum(["en", "bn", "ar", "hi", "ur"]).default("en")
   });
@@ -5709,32 +7289,69 @@ function createApp() {
     const start = Date.now();
     const parsed = visionSchema.safeParse(req.body);
     if (!parsed.success) {
-      return res.status(400).json({ error: "Please upload a valid PNG, JPEG, or WebP image (under ~3.5MB)." });
-    }
-    if (!isGeminiConfigured()) {
-      return res.status(503).json({
-        error: "Visual search requires GEMINI_API_KEY configured on the server."
+      const reqLang = typeof req.body?.language === "string" ? req.body.language : "en";
+      const msgByLang = {
+        bn: "\u0985\u09A8\u09C1\u0997\u09CD\u09B0\u09B9 \u0995\u09B0\u09C7 \u098F\u0995\u099F\u09BF \u09AC\u09C8\u09A7 JPEG, PNG \u0985\u09A5\u09AC\u09BE WebP \u099B\u09AC\u09BF (\u09B8\u09B0\u09CD\u09AC\u09CB\u099A\u09CD\u099A \u09E9.\u09EB MB) \u09A8\u09BF\u09B0\u09CD\u09AC\u09BE\u099A\u09A8 \u0995\u09B0\u09C1\u09A8\u0964",
+        ar: "\u064A\u0631\u062C\u0649 \u0627\u062E\u062A\u064A\u0627\u0631 \u0635\u0648\u0631\u0629 \u0635\u0627\u0644\u062D\u0629 \u0628\u0635\u064A\u063A\u0629 JPEG \u0623\u0648 PNG \u0623\u0648 WebP (\u0628\u062D\u062F \u0623\u0642\u0635\u0649 3.5 \u0645\u064A\u062C\u0627\u0628\u0627\u064A\u062A).",
+        hi: "\u0915\u0943\u092A\u092F\u093E \u090F\u0915 \u092E\u093E\u0928\u094D\u092F JPEG, PNG \u092F\u093E WebP \u091B\u0935\u093F (\u0905\u0927\u093F\u0915\u0924\u092E 3.5 MB) \u091A\u0941\u0928\u0947\u0902\u0964",
+        ur: "\u0628\u0631\u0627\u06C1 \u06A9\u0631\u0645 \u0627\u06CC\u06A9 \u062F\u0631\u0633\u062A JPEG\u060C PNG \u06CC\u0627 WebP \u062A\u0635\u0648\u06CC\u0631 (\u0632\u06CC\u0627\u062F\u06C1 \u0633\u06D2 \u0632\u06CC\u0627\u062F\u06C1 3.5 MB) \u0645\u0646\u062A\u062E\u0628 \u06A9\u0631\u06CC\u06BA\u06D4"
+      };
+      return res.status(400).json({
+        error: msgByLang[reqLang] || "Please upload a valid PNG, JPEG, or WebP image (under 3.5 MB).",
+        code: "invalid_image"
       });
     }
     try {
-      const result = await runVisionSearch(parsed.data);
+      const result = await runMultiProviderVisualSearch(parsed.data);
       const durationMs = Date.now() - start;
-      logAiDiagnostic({
-        provider: "gemini",
-        model: GEMINI_MODEL,
-        requestSource: "vision_search",
-        httpStatus: 200,
-        classification: "ok",
+      const providerLabel = [
+        result.lensProvider ? "SerpAPI Google Lens" : null,
+        result.visionProvider === "gemini" ? "Gemini Vision" : result.visionProvider === "groq" ? "Groq Vision" : null
+      ].filter(Boolean).join(" + ") || "Visual Search";
+      recordTelemetry({
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        route: "/api/ai/vision",
+        provider: providerLabel,
         durationMs,
         ok: true
       });
-      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs, ok: true });
       res.json(result);
     } catch (err) {
       const durationMs = Date.now() - start;
-      const mapped = handleGeminiError(err, "vision_search", durationMs);
-      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs, ok: false, error: mapped.message });
-      res.status(mapped.status).json({ error: mapped.message, classification: mapped.classification });
+      if (err instanceof VisualSearchError) {
+        recordTelemetry({
+          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+          route: "/api/ai/vision",
+          provider: "Visual Search",
+          durationMs,
+          ok: false,
+          error: err.code
+        });
+        return res.status(err.status).json({
+          error: err.message,
+          code: err.code,
+          attemptedProviders: err.attemptedProviders
+        });
+      }
+      const reqLang = parsed.data.language;
+      const fallbackMsg = {
+        bn: "\u09A6\u09C1\u0983\u0996\u09BF\u09A4, \u098F\u0987 \u09AE\u09C1\u09B9\u09C2\u09B0\u09CD\u09A4\u09C7 \u09AD\u09BF\u099C\u09CD\u09AF\u09C1\u09AF\u09BC\u09BE\u09B2 \u09B8\u09BE\u09B0\u09CD\u099A \u09B8\u09AE\u09CD\u09AA\u09A8\u09CD\u09A8 \u0995\u09B0\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF\u0964 \u0985\u09A8\u09C1\u0997\u09CD\u09B0\u09B9 \u0995\u09B0\u09C7 \u0986\u09AC\u09BE\u09B0 \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09C1\u09A8\u0964",
+        ar: "\u0639\u0630\u0631\u064B\u0627\u060C \u062A\u0639\u0630\u0631 \u0625\u062A\u0645\u0627\u0645 \u0627\u0644\u0628\u062D\u062B \u0627\u0644\u0645\u0631\u0626\u064A \u062D\u0627\u0644\u064A\u064B\u0627. \u064A\u0631\u062C\u0649 \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0645\u0631\u0629 \u0623\u062E\u0631\u0649.",
+        hi: "\u0915\u094D\u0937\u092E\u093E \u0915\u0930\u0947\u0902, \u0905\u092D\u0940 \u0935\u093F\u091C\u093C\u0941\u0905\u0932 \u0938\u0930\u094D\u091A \u092A\u0942\u0930\u093E \u0928\u0939\u0940\u0902 \u0939\u094B \u0938\u0915\u093E\u0964 \u0915\u0943\u092A\u092F\u093E \u092B\u093F\u0930 \u0938\u0947 \u092A\u094D\u0930\u092F\u093E\u0938 \u0915\u0930\u0947\u0902\u0964",
+        ur: "\u0645\u0639\u0630\u0631\u062A\u060C \u0627\u0633 \u0648\u0642\u062A \u0648\u06CC\u0698\u0648\u0644 \u0633\u0631\u0686 \u0645\u06A9\u0645\u0644 \u0646\u06C1\u06CC\u06BA \u06C1\u0648 \u0633\u06A9\u0627\u06D4 \u0628\u0631\u0627\u06C1 \u06A9\u0631\u0645 \u062F\u0648\u0628\u0627\u0631\u06C1 \u06A9\u0648\u0634\u0634 \u06A9\u0631\u06CC\u06BA\u06D4"
+      };
+      recordTelemetry({
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        route: "/api/ai/vision",
+        provider: "Visual Search",
+        durationMs,
+        ok: false,
+        error: "visual_search_internal_error"
+      });
+      return res.status(502).json({
+        error: fallbackMsg[reqLang] || "Sorry, visual search could not be completed right now. Please try again.",
+        code: "all_failed"
+      });
     }
   });
   app3.get("/api/pdf/proxy", rateLimit(30, 6e4), async (req, res) => {
@@ -5994,7 +7611,7 @@ function createApp() {
 var app = createApp();
 
 // server/lib/liveVoice.ts
-import { GoogleGenAI as GoogleGenAI3, Modality as Modality2 } from "@google/genai";
+import { GoogleGenAI, Modality } from "@google/genai";
 import { WebSocketServer } from "ws";
 var LIVE_MODEL2 = "gemini-4-live";
 var LIVE_VOICES2 = [
@@ -6005,7 +7622,7 @@ var LIVE_VOICES2 = [
   { id: "Fenrir", label: "Fenrir", description: "Warm & expressive" }
 ];
 var ALLOWED_VOICES2 = new Set(LIVE_VOICES2.map((v) => v.id));
-var LANG_NAMES4 = {
+var LANG_NAMES5 = {
   en: "English",
   bn: "Bengali (\u09AC\u09BE\u0982\u09B2\u09BE)",
   ar: "Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629)",
@@ -6018,7 +7635,7 @@ function getLiveClient() {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
   if (!cachedLiveClient) {
-    cachedLiveClient = new GoogleGenAI3({
+    cachedLiveClient = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
       apiVersion: "v1beta",
       httpOptions: {
@@ -6062,7 +7679,7 @@ function sanitizeVoice(raw) {
   return "Zephyr";
 }
 function sanitizeLanguage(raw) {
-  if (typeof raw === "string" && Object.prototype.hasOwnProperty.call(LANG_NAMES4, raw)) {
+  if (typeof raw === "string" && Object.prototype.hasOwnProperty.call(LANG_NAMES5, raw)) {
     return raw;
   }
   return "en";
@@ -6146,7 +7763,7 @@ function attachGeminiLiveServer(httpServer) {
       const sessionPromise = liveAi.live.connect({
         model: LIVE_MODEL2,
         config: {
-          responseModalities: [Modality2.AUDIO],
+          responseModalities: [Modality.AUDIO],
           speechConfig: {
             voiceConfig: {
               prebuiltVoiceConfig: { voiceName }

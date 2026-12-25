@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
 
 export type UserRole = "user" | "admin";
 
@@ -107,9 +107,10 @@ export function isSupabaseConfigured(): boolean {
 let supabaseAdminClient: SupabaseClient | null = null;
 let supabaseAnonClient: SupabaseClient | null = null;
 
-export function getSupabaseAdmin(): SupabaseClient | null {
+export async function getSupabaseAdmin(): Promise<SupabaseClient | null> {
   if (!isSupabaseConfigured()) return null;
   if (!supabaseAdminClient) {
+    const { createClient } = await import("@supabase/supabase-js");
     supabaseAdminClient = createClient(
       process.env.SUPABASE_URL!.trim(),
       process.env.SUPABASE_SERVICE_ROLE_KEY!.trim(),
@@ -119,9 +120,10 @@ export function getSupabaseAdmin(): SupabaseClient | null {
   return supabaseAdminClient;
 }
 
-export function getSupabaseAnon(): SupabaseClient | null {
+export async function getSupabaseAnon(): Promise<SupabaseClient | null> {
   if (!isSupabaseConfigured()) return null;
   if (!supabaseAnonClient) {
+    const { createClient } = await import("@supabase/supabase-js");
     supabaseAnonClient = createClient(
       process.env.SUPABASE_URL!.trim(),
       process.env.SUPABASE_ANON_KEY!.trim(),
@@ -294,7 +296,7 @@ export async function registerUser(params: {
   const displayName = params.displayName.trim() || email.split("@")[0];
 
   if (isSupabaseConfigured()) {
-    const anon = getSupabaseAnon()!;
+    const anon = (await getSupabaseAnon())!;
     const { data, error } = await anon.auth.signUp({
       email,
       password: params.password,
@@ -353,7 +355,7 @@ export async function loginUser(params: {
   const email = params.email.trim().toLowerCase();
 
   if (isSupabaseConfigured()) {
-    const anon = getSupabaseAnon()!;
+    const anon = (await getSupabaseAnon())!;
     const { data, error } = await anon.auth.signInWithPassword({
       email,
       password: params.password,
@@ -361,7 +363,7 @@ export async function loginUser(params: {
     if (error || !data.user || !data.session) {
       throw new Error(error?.message || "Invalid email or password.");
     }
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const { data: profile } = await admin
       .from("profiles")
       .select("display_name, role, preferred_language, created_at")
@@ -395,7 +397,7 @@ export async function loginUser(params: {
 export async function requestPasswordReset(emailRaw: string, redirectTo?: string): Promise<{ ok: boolean; mode: "supabase" | "preview"; message: string }> {
   const email = emailRaw.trim().toLowerCase();
   if (isSupabaseConfigured()) {
-    const anon = getSupabaseAnon()!;
+    const anon = (await getSupabaseAnon())!;
     const { error } = await anon.auth.resetPasswordForEmail(
       email,
       redirectTo ? { redirectTo } : undefined
@@ -426,7 +428,7 @@ export async function resolveUserFromToken(authHeader?: string): Promise<AppUser
     const cached = getCachedUserForToken(token);
     if (cached) return cached;
 
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const { data, error } = await admin.auth.getUser(token);
     if (error || !data.user) return null;
     const { data: profile } = await admin
@@ -486,7 +488,7 @@ export function revokeBearerToken(authHeader?: string) {
 // ---------------------------------------------------------------------------
 export async function addSearchHistory(userId: string, item: Omit<SearchHistoryItem, "id" | "userId" | "createdAt">) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     await admin.from("search_history").insert({
       user_id: userId,
       query: item.query.slice(0, 500),
@@ -511,7 +513,7 @@ export async function addSearchHistory(userId: string, item: Omit<SearchHistoryI
 
 export async function getUserDashboardData(userId: string) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const [history, saved, bookmarks, conversations, prefs] = await Promise.all([
       admin
         .from("search_history")
@@ -621,7 +623,7 @@ export async function getUserDashboardData(userId: string) {
 
 export async function addSavedSearch(userId: string, item: { label: string; query: string; category: string }) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const { data, error } = await admin
       .from("saved_searches")
       .insert({ user_id: userId, label: item.label, query: item.query, category: item.category })
@@ -646,7 +648,7 @@ export async function addSavedSearch(userId: string, item: { label: string; quer
 
 export async function deleteSavedSearch(userId: string, id: string) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     await admin.from("saved_searches").delete().eq("id", id).eq("user_id", userId);
     return;
   }
@@ -658,7 +660,7 @@ export async function addBookmark(
   item: { title: string; url: string; snippet?: string; category?: string; sourceName?: string }
 ) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const { data, error } = await admin
       .from("bookmarks")
       .upsert(
@@ -706,7 +708,7 @@ export async function addBookmark(
 
 export async function deleteBookmark(userId: string, id: string) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     await admin.from("bookmarks").delete().eq("id", id).eq("user_id", userId);
     return;
   }
@@ -715,7 +717,7 @@ export async function deleteBookmark(userId: string, id: string) {
 
 export async function clearSearchHistory(userId: string) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     await admin.from("search_history").delete().eq("user_id", userId);
     return;
   }
@@ -736,7 +738,7 @@ export async function saveAiConversation(
   }
 ) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     let convId = payload.conversationId;
     if (convId) {
       const { data: existing } = await admin
@@ -805,7 +807,7 @@ export async function saveAiConversation(
 
 export async function updateUserPreferences(userId: string, prefs: Partial<UserPreferences>, displayName?: string) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     await admin.from("user_preferences").upsert({
       user_id: userId,
       theme: prefs.theme ?? "dark",
@@ -842,7 +844,7 @@ export async function addFeedback(item: {
   comment?: string;
 }) {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const { data, error } = await admin
       .from("search_feedback")
       .insert({
@@ -879,7 +881,7 @@ export async function getAdminOverview() {
   let supabaseSchemaError: string | undefined;
 
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const [profilesRes, usersRes, feedbackRes] = await Promise.all([
       admin.from("profiles").select("id", { count: "exact", head: true }),
       admin.from("profiles").select("id, email, display_name, role, preferred_language, created_at").order("created_at", { ascending: false }).limit(50),
@@ -938,7 +940,7 @@ export async function getAdminOverview() {
 
 export async function updateFeedbackStatus(id: string, status: "open" | "reviewed" | "resolved") {
   if (isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     await admin.from("search_feedback").update({ status }).eq("id", id);
     return;
   }

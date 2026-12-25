@@ -1,4 +1,4 @@
-import { GoogleGenAI, Modality } from "@google/genai";
+import type { GoogleGenAI } from "@google/genai";
 import { isGeminiConfigured } from "./gemini.ts";
 import { buildLiveVoiceLanguagePolicy, sanitizeSupportedLanguage } from "./language.ts";
 
@@ -25,12 +25,16 @@ const LANG_NAMES: Record<string, string> = {
 };
 
 let cachedTokenClient: GoogleGenAI | null = null;
-function getLiveTokenClient(): GoogleGenAI {
+async function getLiveTokenClient(): Promise<{
+  client: GoogleGenAI;
+  Modality: (typeof import("@google/genai"))["Modality"];
+}> {
   if (!isGeminiConfigured()) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
+  const sdk = await import("@google/genai");
   if (!cachedTokenClient) {
-    cachedTokenClient = new GoogleGenAI({
+    cachedTokenClient = new sdk.GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
       apiVersion: "v1beta",
       httpOptions: {
@@ -39,7 +43,7 @@ function getLiveTokenClient(): GoogleGenAI {
       },
     });
   }
-  return cachedTokenClient;
+  return { client: cachedTokenClient, Modality: sdk.Modality };
 }
 
 function buildLiveSystemInstruction(language: string): string {
@@ -67,7 +71,7 @@ export async function mintLiveVoiceToken(params: {
   const language =
     params.language && Object.prototype.hasOwnProperty.call(LANG_NAMES, params.language) ? params.language : "en";
 
-  const client = getLiveTokenClient();
+  const { client, Modality } = await getLiveTokenClient();
   const expireTime = new Date(Date.now() + 10 * 60_000).toISOString();
   const newSessionExpireTime = new Date(Date.now() + 60_000).toISOString();
 

@@ -14,6 +14,7 @@ export interface PartnerPayload {
   countryCode: string | null;
   countryLabel: string;
   language: ChatLanguage;
+  partnerType?: "human" | "ai";
 }
 
 export interface ChatMessagePayload {
@@ -21,6 +22,7 @@ export interface ChatMessagePayload {
   sender: "self" | "partner";
   content: string;
   createdAt: string;
+  partnerType?: "human" | "ai";
 }
 
 interface LocalSession {
@@ -216,6 +218,10 @@ export function sanitizeMessageText(raw: string): string {
     .slice(0, 1000);
 }
 
+export function checkChatMessageSafety(sessionId: string, text: string): { ok: boolean; reason?: string } {
+  return checkMessageSafety(sessionId, text);
+}
+
 function checkMessageSafety(sessionId: string, text: string): { ok: boolean; reason?: string } {
   const state = getAbuseState(sessionId);
   const now = Date.now();
@@ -350,7 +356,7 @@ export async function checkSupabaseChatCapabilities(force = false): Promise<Chat
     return val;
   }
 
-  const admin = getSupabaseAdmin()!;
+  const admin = (await getSupabaseAdmin())!;
   const tableNames = Object.keys(emptyTables);
   const tableChecks = await Promise.all(
     tableNames.map(async (name) => {
@@ -442,7 +448,7 @@ async function maybeCleanupExpiredSupabase() {
   if (now - lastCleanupAt < 25_000) return;
   lastCleanupAt = now;
   try {
-    const admin = getSupabaseAdmin();
+    const admin = await getSupabaseAdmin();
     if (admin) await admin.rpc("cleanup_expired_anonymous_chat");
   } catch {
     // Non-fatal opportunistic sweep
@@ -545,7 +551,7 @@ export async function getLiveStats(): Promise<{
     }
     liveStatsInFlight = (async () => {
       try {
-        const admin = getSupabaseAdmin()!;
+        const admin = (await getSupabaseAdmin())!;
         const activeCutoff = new Date(Date.now() - HEARTBEAT_ACTIVE_MS).toISOString();
         const [onlineRes, waitingRes, roomsRes] = await Promise.all([
           admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).gt("last_heartbeat", activeCutoff).neq("status", "ended"),
@@ -616,7 +622,7 @@ export async function initOrResumeSession(params: {
 
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
     void maybeCleanupExpiredSupabase();
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
 
     // Try resuming valid existing session
     if (verifiedSid) {
@@ -773,17 +779,18 @@ export async function syncSessionState(
     id: string;
     status: string;
     current_room_id: string | null;
+    queued_at?: string | null;
   }
 ) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const session = preloadedSession
       ? preloadedSession
       : (
           await admin
             .from("anon_chat_sessions")
-            .select("id, status, current_room_id")
+            .select("id, status, current_room_id, queued_at")
             .eq("id", sessionId)
             .maybeSingle()
         ).data;
@@ -868,12 +875,20 @@ export async function syncSessionState(
     }
 
     await heartbeatPromise;
+    const queuedAtIso = session.status === "waiting" ? (session.queued_at ?? null) : null;
+    const secondsWaiting =
+      queuedAtIso && Number.isFinite(Date.parse(queuedAtIso))
+        ? Math.max(0, Math.floor((Date.now() - Date.parse(queuedAtIso)) / 1000))
+        : 0;
     return {
       status: session.status as ChatStatus,
       roomId: null,
       channelName: null,
       partner: null,
       messages: [] as ChatMessagePayload[],
+      queuedAt: queuedAtIso,
+      secondsWaiting,
+      aiFallbackAfterSec: 12,
       stats: await getLiveStats(),
     };
   }
@@ -921,12 +936,21 @@ export async function syncSessionState(
     session.status = "idle";
   }
 
+  const localQueuedAtIso =
+    session.status === "waiting" && session.queuedAt ? new Date(session.queuedAt).toISOString() : null;
+  const localSecondsWaiting =
+    session.status === "waiting" && session.queuedAt
+      ? Math.max(0, Math.floor((Date.now() - session.queuedAt) / 1000))
+      : 0;
   return {
     status: session.status,
     roomId: null,
     channelName: null,
     partner: null,
     messages: [] as ChatMessagePayload[],
+    queuedAt: localQueuedAtIso,
+    secondsWaiting: localSecondsWaiting,
+    aiFallbackAfterSec: 12,
     stats: await getLiveStats(),
   };
 }
@@ -942,7 +966,7 @@ export async function joinQueueAtomic(sessionId: string, preferredLanguage: Chat
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
     void maybeCleanupExpiredSupabase();
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
 
     // Update heartbeat first so caller is definitely eligible & active
     const { data: selfRow } = await admin
@@ -975,12 +999,24 @@ export async function joinQueueAtomic(sessionId: string, preferredLanguage: Chat
 
     const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
     if (!row || !row.matched || !row.room_id) {
+      const { data: qRow } = await admin
+        .from("anon_chat_sessions")
+        .select("queued_at")
+        .eq("id", sessionId)
+        .maybeSingle();
+      const queuedAtIso = qRow?.queued_at ?? new Date().toISOString();
+      const secondsWaiting = Number.isFinite(Date.parse(queuedAtIso))
+        ? Math.max(0, Math.floor((Date.now() - Date.parse(queuedAtIso)) / 1000))
+        : 0;
       return {
         status: "waiting" as const,
         roomId: null,
         channelName: null,
         partner: null,
         messages: [] as ChatMessagePayload[],
+        queuedAt: queuedAtIso,
+        secondsWaiting,
+        aiFallbackAfterSec: 12,
         stats: await getLiveStats(),
       };
     }
@@ -1006,6 +1042,7 @@ export async function joinQueueAtomic(sessionId: string, preferredLanguage: Chat
       countryCode: row.partner_country_code,
       countryLabel: row.partner_country_label,
       language: partnerLang,
+      partnerType: "human",
     };
 
     const selfPayload: PartnerPayload = {
@@ -1074,12 +1111,16 @@ export async function joinQueueAtomic(sessionId: string, preferredLanguage: Chat
   );
 
   if (candidates.length === 0) {
+    const queuedAtIso = new Date(self.queuedAt).toISOString();
     return {
       status: "waiting" as const,
       roomId: null,
       channelName: null,
       partner: null,
       messages: [] as ChatMessagePayload[],
+      queuedAt: queuedAtIso,
+      secondsWaiting: Math.max(0, Math.floor((Date.now() - self.queuedAt) / 1000)),
+      aiFallbackAfterSec: 12,
       stats: await getLiveStats(),
     };
   }
@@ -1114,6 +1155,7 @@ export async function joinQueueAtomic(sessionId: string, preferredLanguage: Chat
       countryCode: partner.countryCode,
       countryLabel: partner.countryLabel,
       language: partner.preferredLanguage,
+      partnerType: "human" as const,
     },
     messages: [] as ChatMessagePayload[],
     stats: await getLiveStats(),
@@ -1123,7 +1165,7 @@ export async function joinQueueAtomic(sessionId: string, preferredLanguage: Chat
 export async function cancelQueue(sessionId: string) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     await admin
       .from("anon_chat_sessions")
       .update({ status: "idle", queued_at: null, last_heartbeat: new Date().toISOString() })
@@ -1161,7 +1203,7 @@ export async function sendChatMessage(params: {
 
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const { data: session } = await admin
       .from("anon_chat_sessions")
       .select("id, status, current_room_id")
@@ -1252,7 +1294,7 @@ export async function broadcastTyping(sessionId: string, isTyping: boolean) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (!caps.supabaseSchemaReady || !isSupabaseConfigured()) return { ok: true };
 
-  const admin = getSupabaseAdmin()!;
+  const admin = (await getSupabaseAdmin())!;
   const { data: session } = await admin
     .from("anon_chat_sessions")
     .select("current_room_id, status")
@@ -1288,7 +1330,7 @@ export async function endActiveRoom(
 ): Promise<{ ended: boolean; partnerHash: string | null; roomId: string | null }> {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const { data: session } = await admin
       .from("anon_chat_sessions")
       .select("id, current_room_id")
@@ -1367,7 +1409,7 @@ export async function endActiveRoom(
 export async function blockPartnerAndEnd(sessionId: string) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const { data: self } = await admin
       .from("anon_chat_sessions")
       .select("client_hash")
@@ -1403,7 +1445,7 @@ export async function reportPartner(params: {
   const cleanDetails = params.details.trim().slice(0, 500);
 
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    const admin = getSupabaseAdmin()!;
+    const admin = (await getSupabaseAdmin())!;
     const { data: self } = await admin
       .from("anon_chat_sessions")
       .select("client_hash, current_room_id")

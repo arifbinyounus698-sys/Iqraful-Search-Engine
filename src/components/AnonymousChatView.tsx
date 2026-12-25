@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   Ban,
+  Bot,
+  Check,
   CheckCircle2,
   Clock,
   Flag,
@@ -16,6 +18,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  UserCheck,
   UserX,
   Wifi,
   WifiOff,
@@ -33,6 +36,7 @@ interface PartnerInfo {
   countryCode: string | null;
   countryLabel: string;
   language: ChatLanguageOption;
+  partnerType?: "human" | "ai";
 }
 
 interface ChatMessageItem {
@@ -40,6 +44,8 @@ interface ChatMessageItem {
   sender: "self" | "partner" | "system";
   content: string;
   createdAt: string;
+  partnerType?: "human" | "ai";
+  delivery?: "sending" | "sent" | "failed";
 }
 
 interface ChatStats {
@@ -70,7 +76,40 @@ interface SessionPayload {
   channelName: string | null;
   partner: PartnerInfo | null;
   messages: ChatMessageItem[];
+  queuedAt?: string | null;
+  secondsWaiting?: number;
+  aiFallbackAfterSec?: number;
   stats: ChatStats;
+}
+
+interface AiActivateResponse {
+  activated: boolean;
+  status: "matched_human" | "matched_ai" | "waiting" | "ended";
+  aiFallbackAfterSec: number;
+  secondsRemaining: number;
+  aiToken?: string;
+  roomId?: string;
+  partner?: PartnerInfo;
+  greeting?: ChatMessageItem;
+  provider?: string;
+  model?: string;
+  fallbackUsed?: boolean;
+  humanMatch?: SessionPayload;
+}
+
+interface AiMessageResponse {
+  ok: boolean;
+  userMessage: ChatMessageItem;
+  aiMessage: ChatMessageItem;
+  provider: string;
+  model: string;
+  fallbackUsed: boolean;
+}
+
+interface HumanPeekResponse {
+  available: boolean;
+  waitingCount: number;
+  preview?: { countryLabel: string; language: ChatLanguageOption };
 }
 
 interface AnonymousChatViewProps {
@@ -120,6 +159,26 @@ interface ChatCopy {
   youLabel: string;
   matchedBanner: string;
   blockedNotice: string;
+  aiBadge: string;
+  aiPartnerConnected: string;
+  aiMatchedBanner: string;
+  aiTyping: string;
+  countdownHint: string;
+  aiJoining: string;
+  humanFoundTitle: string;
+  humanFoundSub: string;
+  switchToHuman: string;
+  stayWithAi: string;
+  switchConfirmTitle: string;
+  switchConfirmDesc: string;
+  switchConfirmBtn: string;
+  offlineLabel: string;
+  connectionLostBanner: string;
+  msgSending: string;
+  msgSent: string;
+  msgFailedRetry: string;
+  aiUnavailableNotice: string;
+  aiBackgroundSearching: string;
 }
 
 const CHAT_COPY: Record<SupportedLanguage, ChatCopy> = {
@@ -165,28 +224,48 @@ const CHAT_COPY: Record<SupportedLanguage, ChatCopy> = {
     youLabel: "You",
     matchedBanner: "You are now connected with a real person. Messages clear automatically when the chat ends.",
     blockedNotice: "User blocked for 24 hours. You will not be matched with them again.",
+    aiBadge: "AI",
+    aiPartnerConnected: "AI Partner Connected",
+    aiMatchedBanner: "You are chatting with Iqraful AI Chat Partner (AI assistant — not a real human). We will alert you if a real person becomes available.",
+    aiTyping: "is typing...",
+    countdownHint: "Searching for a real human first. If no one joins in {s}s, Iqraful AI Chat Partner will step in.",
+    aiJoining: "No human found yet — connecting Iqraful AI Chat Partner...",
+    humanFoundTitle: "Human Partner Found!",
+    humanFoundSub: "A real person from {c} is ready to chat right now.",
+    switchToHuman: "Switch to Human Chat",
+    stayWithAi: "Stay with AI",
+    switchConfirmTitle: "Switch to Human Chat?",
+    switchConfirmDesc: "Your current AI conversation will end and clear immediately, and we will connect you with the real person.",
+    switchConfirmBtn: "Yes, Switch Now",
+    offlineLabel: "Offline",
+    connectionLostBanner: "Connection lost. Trying to reconnect automatically...",
+    msgSending: "Sending...",
+    msgSent: "Sent",
+    msgFailedRetry: "Failed · Retry",
+    aiUnavailableNotice: "Iqraful AI Chat Partner is temporarily unavailable. Still searching for a real human...",
+    aiBackgroundSearching: "Checking for real humans in the background",
   },
   bn: {
     title: "অ্যানোনিমাস গ্লোবাল চ্যাট",
-    subtitle: "কোনো অ্যাকাউন্ট, লগইন বা প্রোফাইল ছাড়াই পৃথিবীর যেকোনো প্রান্তের একজন বাস্তব মানুষের সাথে সরাসরি কথা বলুন।",
+    subtitle: "কোনো অ্যাকাউন্ট, লগইন বা প্রোফাইল ছাড়াই পৃথিবীর যেকোনো প্রান্তের একজন বাস্তব মানুষের সাথে সরাসরি কথা বলুন। মানুষ না পেলে স্বচ্ছভাবে পরিচিত Iqraful AI Chat Partner যুক্ত হবে।",
     backToSearch: "সার্চে ফিরুন",
     noAccount: "কোনো অ্যাকাউন্ট লাগবে না",
-    autoDelete: "চ্যাট শেষে স্বয়ংক্রিয় ডিলিট",
-    realMatch: "রিয়েল-টাইম গ্লোবাল ম্যাচ",
+    autoDelete: "চ্যাট শেষে স্বয়ংক্রিয় ডিলিট",
+    realMatch: "হিউম্যান ফার্স্ট · AI ব্যাকআপ",
     preferredLang: "পছন্দের ভাষা",
     anyLanguage: "যেকোনো ভাষা",
     startChat: "চ্যাট শুরু করুন",
     onlineNow: "এখন অনলাইনে",
-    waitingLabel: "অপেক্ষায়",
+    waitingLabel: "অপেক্ষায়",
     waitingTitle: "বিশ্বজুড়ে একজন বাস্তব পার্টনার খোঁজা হচ্ছে...",
-    waitingDesc: "কোনো বট বা নকল রিপ্লাই নেই। অন্য একজন বাস্তব ব্যবহারকারী যুক্ত হওয়া মাত্রই আপনি স্বয়ংক্রিয়ভাবে কানেক্ট হবেন।",
+    waitingDesc: "প্রথমে বাস্তব মানুষের সাথে সংযোগের চেষ্টা চলছে। অন্য কেউ যুক্ত হলেই সরাসরি কানেক্ট হয়ে যাবেন।",
     cancel: "বাতিল করুন",
     connected: "সংযুক্ত",
     connecting: "সংযোগ হচ্ছে...",
     reconnecting: "পুনরায় সংযোগ হচ্ছে...",
     partnerReconnecting: "পার্টনার পুনরায় সংযোগ হচ্ছে...",
-    partnerLeft: "আপনার পার্টনার চ্যাট ছেড়ে গেছেন বা সংযোগ বিচ্ছিন্ন হয়েছে।",
-    youEnded: "চ্যাট শেষ হয়েছে। সব মেসেজ তাৎক্ষণিকভাবে মুছে ফেলা হয়েছে।",
+    partnerLeft: "আপনার পার্টনার চ্যাট ছেড়ে গেছেন বা সংযোগ বিচ্ছিন্ন হয়েছে।",
+    youEnded: "চ্যাট শেষ হয়েছে। সব মেসেজ তাৎক্ষণিকভাবে মুছে ফেলা হয়েছে।",
     nextPartner: "নতুন পার্টনার",
     endChat: "চ্যাট শেষ",
     block: "ব্লক",
@@ -197,32 +276,52 @@ const CHAT_COPY: Record<SupportedLanguage, ChatCopy> = {
     send: "পাঠান",
     newChat: "আরেকজন পার্টনার খুঁজুন",
     reportTitle: "ব্যবহারকারীর বিরুদ্ধে রিপোর্ট করুন",
-    reportSubtitle: "রিপোর্ট সম্পূর্ণ গোপনীয় — কোনো ব্যক্তিগত তথ্য সংরক্ষণ হয় না।",
+    reportSubtitle: "রিপোর্ট সম্পূর্ণ গোপনীয় — কোনো ব্যক্তিগত তথ্য সংরক্ষণ হয় না।",
     reportDetails: "ঐচ্ছিক মন্তব্য (কী ঘটেছে?)",
     alsoBlock: "এই ব্যবহারকারীকে ব্লক করে চ্যাট শেষ করুন",
     submitReport: "রিপোর্ট পাঠান",
     networkNoteRealtime: "লাইভ গ্লোবাল রিয়েলটাইম নেটওয়ার্ক",
     networkNoteSync: "লাইভ সিঙ্কড গ্লোবাল কিউ",
     networkNoteFallback: "অস্থায়ী সিঙ্ক মোড (গ্লোবাল স্কেলের জন্য Supabase সেট করুন)",
-    emptyRoomHint: "হ্যালো বলুন! ভদ্রভাবে কথা বলুন এবং ব্যক্তিগত তথ্য শেয়ার করবেন না।",
+    emptyRoomHint: "হ্যালো বলুন! ভদ্রভাবে কথা বলুন এবং ব্যক্তিগত তথ্য শেয়ার করবেন না।",
     youLabel: "আপনি",
-    matchedBanner: "আপনি একজন বাস্তব মানুষের সাথে যুক্ত হয়েছেন। চ্যাট শেষ হলেই মেসেজ মুছে যাবে।",
-    blockedNotice: "ব্যবহারকারীকে ২৪ ঘণ্টার জন্য ব্লক করা হয়েছে।",
+    matchedBanner: "আপনি একজন বাস্তব মানুষের সাথে যুক্ত হয়েছেন। চ্যাট শেষ হলেই মেসেজ মুছে যাবে।",
+    blockedNotice: "ব্যবহারকারীকে ২৪ ঘণ্টার জন্য ব্লক করা হয়েছে।",
+    aiBadge: "AI",
+    aiPartnerConnected: "AI পার্টনার সংযুক্ত",
+    aiMatchedBanner: "আপনি এখন Iqraful AI Chat Partner-এর সাথে কথা বলছেন (AI সহকারী — বাস্তব মানুষ নয়)। কোনো বাস্তব মানুষ পাওয়া গেলে আমরা আপনাকে জানাব।",
+    aiTyping: "লিখছে...",
+    countdownHint: "প্রথমে বাস্তব মানুষ খোঁজা হচ্ছে। {s} সেকেন্ডের মধ্যে কাউকে না পেলে Iqraful AI Chat Partner যুক্ত হবে।",
+    aiJoining: "এখনো বাস্তব মানুষ পাওয়া যায়নি — Iqraful AI Chat Partner যুক্ত হচ্ছে...",
+    humanFoundTitle: "বাস্তব পার্টনার পাওয়া গেছে!",
+    humanFoundSub: "{c} থেকে একজন বাস্তব মানুষ এই মুহূর্তে কথা বলতে প্রস্তুত।",
+    switchToHuman: "Human Chat-এ যান",
+    stayWithAi: "AI-এর সাথে থাকুন",
+    switchConfirmTitle: "Human Chat-এ পরিবর্তন করবেন?",
+    switchConfirmDesc: "আপনার চলমান AI কথোপকথনটি সঙ্গে সঙ্গে শেষ ও মুছে যাবে, এবং আপনাকে বাস্তব মানুষটির সাথে যুক্ত করা হবে।",
+    switchConfirmBtn: "হ্যাঁ, পরিবর্তন করুন",
+    offlineLabel: "অফলাইন",
+    connectionLostBanner: "ইন্টারনেট সংযোগ বিচ্ছিন্ন হয়েছে। স্বয়ংক্রিয়ভাবে পুনরায় সংযোগের চেষ্টা চলছে...",
+    msgSending: "পাঠানো হচ্ছে...",
+    msgSent: "পাঠানো হয়েছে",
+    msgFailedRetry: "ব্যর্থ · আবার চেষ্টা",
+    aiUnavailableNotice: "Iqraful AI Chat Partner এই মুহূর্তে সাড়া দিতে পারছে না। বাস্তব মানুষ খোঁজা অব্যাহত আছে...",
+    aiBackgroundSearching: "ব্যাকগ্রাউন্ডে বাস্তব মানুষ খোঁজা হচ্ছে",
   },
   ar: {
     title: "الدردشة العالمية المجهولة",
-    subtitle: "تحدث مباشرة مع شخص حقيقي من أي مكان في العالم دون حساب أو تسجيل دخول.",
+    subtitle: "تحدث مباشرة مع شخص حقيقي حول العالم، وإن لم يتوفر شخص الآن سينضم شريك Iqraful AI بشفافية.",
     backToSearch: "العودة للبحث",
     noAccount: "بدون حساب",
     autoDelete: "حذف تلقائي بعد المحادثة",
-    realMatch: "اتصال فوري حقيقي",
+    realMatch: "بشر أولاً · AI احتياطي",
     preferredLang: "اللغة المفضلة",
     anyLanguage: "أي لغة",
     startChat: "ابدأ الدردشة",
     onlineNow: "متصل الآن",
     waitingLabel: "في الانتظار",
     waitingTitle: "جارٍ البحث عن شريك حقيقي حول العالم...",
-    waitingDesc: "لا توجد ردود آلية أو حسابات وهمية. ستتصل فور دخول شخص حقيقي آخر.",
+    waitingDesc: "نبحث أولاً عن شخص حقيقي. ستتصل تلقائياً فور انضمام أحد.",
     cancel: "إلغاء",
     connected: "متصل",
     connecting: "جارٍ الاتصال...",
@@ -251,21 +350,41 @@ const CHAT_COPY: Record<SupportedLanguage, ChatCopy> = {
     youLabel: "أنت",
     matchedBanner: "أنت الآن متصل بشخص حقيقي. يتم مسح الرسائل عند إنهاء الدردشة.",
     blockedNotice: "تم حظر المستخدم لمدة 24 ساعة.",
+    aiBadge: "AI",
+    aiPartnerConnected: "شريك AI متصل",
+    aiMatchedBanner: "أنت تتحدث الآن مع Iqraful AI Chat Partner (مساعد ذكي وليس إنساناً حقيقياً).",
+    aiTyping: "يكتب الآن...",
+    countdownHint: "نبحث عن شخص حقيقي أولاً. إن لم ينضم أحد خلال {s} ثانية سينضم شريك Iqraful AI.",
+    aiJoining: "جارٍ توصيل Iqraful AI Chat Partner...",
+    humanFoundTitle: "تم العثور على شريك حقيقي!",
+    humanFoundSub: "شخص حقيقي من {c} مستعد للدردشة الآن.",
+    switchToHuman: "الانتقال إلى دردشة حقيقية",
+    stayWithAi: "البقاء مع AI",
+    switchConfirmTitle: "الانتقال إلى دردشة بشرية؟",
+    switchConfirmDesc: "ستنتهي محادثة AI الحالية وتُمسح فوراً للاتصال بالشخص الحقيقي.",
+    switchConfirmBtn: "نعم، انتقل الآن",
+    offlineLabel: "غير متصل",
+    connectionLostBanner: "انقطع الاتصال. جارٍ إعادة المحاولة...",
+    msgSending: "جارٍ الإرسال...",
+    msgSent: "تم الإرسال",
+    msgFailedRetry: "فشل · إعادة المحاولة",
+    aiUnavailableNotice: "شريك AI غير متاح مؤقتاً. مستمرون في البحث عن شخص حقيقي...",
+    aiBackgroundSearching: "نبحث عن أشخاص حقيقيين في الخلفية",
   },
   hi: {
     title: "एनोनिमस ग्लोबल चैट",
-    subtitle: "बिना किसी अकाउंट, लॉगिन या प्रोफ़ाइल के दुनिया भर के किसी भी असली व्यक्ति से सीधे बात करें।",
+    subtitle: "दुनिया भर के असली व्यक्ति से सीधे बात करें। तुरंत कोई न मिले तो Iqraful AI Chat Partner पारदर्शी रूप से जुड़ जाएगा।",
     backToSearch: "सर्च पर लौटें",
     noAccount: "कोई अकाउंट आवश्यक नहीं",
     autoDelete: "चैट के बाद ऑटो-डिलीट",
-    realMatch: "रियल-टाइम ग्लोबल मैच",
+    realMatch: "इंसान पहले · AI बैकअप",
     preferredLang: "पसंदीदा भाषा",
     anyLanguage: "कोई भी भाषा",
     startChat: "चैट शुरू करें",
     onlineNow: "अभी ऑनलाइन",
     waitingLabel: "कतार में",
     waitingTitle: "दुनिया भर में किसी असली पार्टनर को खोजा जा रहा है...",
-    waitingDesc: "कोई बॉट या नकली जवाब नहीं। जैसे ही कोई अन्य असली व्यक्ति जुड़ेगा, आप अपने आप कनेक्ट हो जाएंगे।",
+    waitingDesc: "पहले असली इंसान की खोज की जा रही है। जैसे ही कोई जुड़ेगा, आप कनेक्ट हो जाएंगे।",
     cancel: "रद्द करें",
     connected: "कनेक्टेड",
     connecting: "कनेक्ट हो रहा है...",
@@ -294,21 +413,41 @@ const CHAT_COPY: Record<SupportedLanguage, ChatCopy> = {
     youLabel: "आप",
     matchedBanner: "आप अब एक असली व्यक्ति से जुड़ चुके हैं। चैट समाप्त होने पर संदेश मिट जाएंगे।",
     blockedNotice: "उपयोगकर्ता को 24 घंटे के लिए ब्लॉक किया गया।",
+    aiBadge: "AI",
+    aiPartnerConnected: "AI पार्टनर कनेक्टेड",
+    aiMatchedBanner: "आप Iqraful AI Chat Partner (AI सहायक — असली इंसान नहीं) से बात कर रहे हैं।",
+    aiTyping: "लिख रहा है...",
+    countdownHint: "पहले असली इंसान खोजा जा रहा है। {s} सेकंड में कोई न मिलने पर Iqraful AI जुड़ जाएगा।",
+    aiJoining: "Iqraful AI Chat Partner से जोड़ा जा रहा है...",
+    humanFoundTitle: "असली पार्टनर मिल गया!",
+    humanFoundSub: "{c} से एक असली व्यक्ति अभी बात करने के लिए तैयार है।",
+    switchToHuman: "Human Chat पर जाएं",
+    stayWithAi: "AI के साथ रहें",
+    switchConfirmTitle: "असली व्यक्ति से चैट शुरू करें?",
+    switchConfirmDesc: "आपकी वर्तमान AI बातचीत तुरंत समाप्त होकर मिट जाएगी।",
+    switchConfirmBtn: "हाँ, बदलें",
+    offlineLabel: "ऑफ़लाइन",
+    connectionLostBanner: "कनेक्शन टूट गया। पुनः जुड़ने की कोशिश जारी है...",
+    msgSending: "भेजा जा रहा है...",
+    msgSent: "भेजा गया",
+    msgFailedRetry: "विफल · फिर प्रयास करें",
+    aiUnavailableNotice: "AI पार्टनर अभी अनुपलब्ध है। असली इंसान की खोज जारी है...",
+    aiBackgroundSearching: "बैकग्राउंड में असली इंसान खोजे जा रहे हैं",
   },
   ur: {
     title: "گمنام عالمی چیٹ",
-    subtitle: "بغیر کسی اکاؤنٹ، لاگ ان یا پروفائل کے دنیا بھر کے کسی بھی حقیقی شخص سے براہِ راست بات کریں۔",
+    subtitle: "دنیا بھر کے حقیقی شخص سے بات کریں۔ کوئی فوراً نہ ملے تو Iqraful AI Chat Partner شفاف طور پر شامل ہو جائے گا۔",
     backToSearch: "تلاش پر واپس جائیں",
     noAccount: "اکاؤنٹ کی ضرورت نہیں",
     autoDelete: "چیٹ کے بعد خودکار حذف",
-    realMatch: "ریئل ٹائم گلوبل میچ",
+    realMatch: "انسان پہلے · AI بیک اپ",
     preferredLang: "پسندیدہ زبان",
     anyLanguage: "کوئی بھی زبان",
     startChat: "چیٹ شروع کریں",
     onlineNow: "ابھی آن لائن",
     waitingLabel: "انتظار میں",
     waitingTitle: "دنیا بھر میں ایک حقیقی ساتھی تلاش کیا جا رہا ہے...",
-    waitingDesc: "کوئی بوٹ یا جعلی جواب نہیں۔ جیسے ہی کوئی اور حقیقی شخص شامل ہوگا آپ خودکار طور پر منسلک ہو جائیں گے۔",
+    waitingDesc: "پہلے حقیقی انسان کو تلاش کیا جا رہا ہے۔ جیسے ہی کوئی شامل ہوگا آپ منسلک ہو جائیں گے۔",
     cancel: "منسوخ کریں",
     connected: "منسلک",
     connecting: "منسلک ہو رہا ہے...",
@@ -337,6 +476,26 @@ const CHAT_COPY: Record<SupportedLanguage, ChatCopy> = {
     youLabel: "آپ",
     matchedBanner: "آپ اب ایک حقیقی شخص سے منسلک ہیں۔ چیٹ ختم ہونے پر پیغامات حذف ہو جائیں گے۔",
     blockedNotice: "صارف کو 24 گھنٹے کے لیے بلاک کر دیا گیا ہے۔",
+    aiBadge: "AI",
+    aiPartnerConnected: "AI پارٹنر منسلک",
+    aiMatchedBanner: "آپ Iqraful AI Chat Partner (AI معاون — حقیقی انسان نہیں) سے بات کر رہے ہیں۔",
+    aiTyping: "لکھ رہا ہے...",
+    countdownHint: "پہلے حقیقی انسان تلاش کیا جا رہا ہے۔ {s} سیکنڈ میں کوئی نہ ملا تو Iqraful AI شامل ہوگا۔",
+    aiJoining: "Iqraful AI Chat Partner سے رابطہ ہو رہا ہے...",
+    humanFoundTitle: "حقیقی ساتھی مل گیا!",
+    humanFoundSub: "{c} سے ایک حقیقی شخص ابھی بات کرنے کے لیے تیار ہے۔",
+    switchToHuman: "Human Chat میں جائیں",
+    stayWithAi: "AI کے ساتھ رہیں",
+    switchConfirmTitle: "حقیقی انسان سے چیٹ شروع کریں؟",
+    switchConfirmDesc: "موجودہ AI گفتگو فوراً ختم اور حذف ہو جائے گی۔",
+    switchConfirmBtn: "جی ہاں، تبدیل کریں",
+    offlineLabel: "آف لائن",
+    connectionLostBanner: "رابطہ منقطع ہو گیا۔ دوبارہ جڑنے کی کوشش جاری ہے...",
+    msgSending: "بھیجا جا رہا ہے...",
+    msgSent: "بھیج دیا گیا",
+    msgFailedRetry: "ناکام · دوبارہ کوشش",
+    aiUnavailableNotice: "AI پارٹنر عارضی طور پر دستیاب نہیں۔ حقیقی انسان کی تلاش جاری ہے...",
+    aiBackgroundSearching: "پس منظر میں حقیقی انسان تلاش کیے جا رہے ہیں",
   },
 };
 
@@ -395,6 +554,11 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
   const isTypingSentRef = useRef(false);
   const partnerHadPresenceRef = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  // Ephemeral AI hybrid state strictly in React memory (never localStorage/sessionStorage)
+  const aiTokenRef = useRef<string | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiActivatingRef = useRef(false);
+  const aiRetryAfterRef = useRef(0);
 
   const [connState, setConnState] = useState<ConnectionState>("connecting");
   const [chatConfig, setChatConfig] = useState<ChatPublicConfig | null>(null);
@@ -408,6 +572,11 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [waitSeconds, setWaitSeconds] = useState(0);
+  const [aiFallbackSec, setAiFallbackSec] = useState(12);
+  const [aiJoining, setAiJoining] = useState(false);
+  const [humanAvailable, setHumanAvailable] = useState<{ countryLabel: string; language: ChatLanguageOption } | null>(null);
+  const [switchConfirmOpen, setSwitchConfirmOpen] = useState(false);
+  const [switchingToHuman, setSwitchingToHuman] = useState(false);
   const [endedReason, setEndedReason] = useState<"ended" | "left" | "blocked" | null>(null);
   const [stats, setStats] = useState<ChatStats>({ onlineCount: 0, waitingCount: 0, activeRooms: 0 });
   const [banner, setBanner] = useState<{ kind: "warning" | "error" | "notice"; text: string } | null>(null);
@@ -544,6 +713,29 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
     [appendMessageUnique, teardownRoomChannel]
   );
 
+  const cancelInFlightAi = useCallback(() => {
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    }
+    setAiJoining(false);
+    aiActivatingRef.current = false;
+  }, []);
+
+  const endAiSessionSilently = useCallback(() => {
+    const token = aiTokenRef.current;
+    cancelInFlightAi();
+    aiTokenRef.current = null;
+    setHumanAvailable(null);
+    setSwitchConfirmOpen(false);
+    if (token && sessionTokenRef.current) {
+      void chatFetch("/api/chat/ai/end", {
+        method: "POST",
+        body: JSON.stringify({ aiToken: token }),
+      }).catch(() => null);
+    }
+  }, [cancelInFlightAi, chatFetch]);
+
   const applyMatchedState = useCallback(
     (payload: {
       partner: PartnerInfo;
@@ -551,7 +743,9 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
       senderTag?: string;
       messages?: ChatMessageItem[];
     }) => {
-      setPartner(payload.partner);
+      // Human match ALWAYS supersedes any AI session
+      endAiSessionSilently();
+      setPartner({ ...payload.partner, partnerType: payload.partner.partnerType ?? "human" });
       setPartnerReconnecting(false);
       setPartnerTyping(false);
       setEndedReason(null);
@@ -580,7 +774,37 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
         subscribeToRoom(payload.channelName, payload.senderTag || "");
       }
     },
-    [copy.matchedBanner, subscribeToRoom]
+    [copy.matchedBanner, endAiSessionSilently, subscribeToRoom]
+  );
+
+  const applyAiMatchedState = useCallback(
+    (res: AiActivateResponse) => {
+      if (!res.aiToken || !res.partner) return;
+      teardownRoomChannel();
+      aiTokenRef.current = res.aiToken;
+      setAiJoining(false);
+      setHumanAvailable(null);
+      setSwitchConfirmOpen(false);
+      setPartner({ ...res.partner, partnerType: "ai" });
+      setPartnerReconnecting(false);
+      setPartnerTyping(false);
+      setEndedReason(null);
+      setPhase("matched");
+
+      const sysMsg: ChatMessageItem = {
+        id: `sys-ai-${res.roomId || createUuid()}`,
+        sender: "system",
+        content: copy.aiMatchedBanner,
+        createdAt: new Date().toISOString(),
+        partnerType: "ai",
+      };
+      const initial: ChatMessageItem[] = [sysMsg];
+      if (res.greeting) {
+        initial.push({ ...res.greeting, partnerType: "ai" });
+      }
+      setMessages(initial);
+    },
+    [copy.aiMatchedBanner, teardownRoomChannel]
   );
 
   const subscribeToInbox = useCallback(
@@ -752,15 +976,18 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
     };
   }, [appendMessageUnique, applyMatchedState, chatFetch, phase, teardownRoomChannel]);
 
-  // Waiting safety poll (every 4s) so a missed background broadcast never strands a user (paused while tab is hidden)
+  // Browser online/offline reconnect handling
   useEffect(() => {
-    if (phase !== "waiting") return;
-    const secTimer = setInterval(() => setWaitSeconds((s) => s + 1), 1000);
-    const pollTimer = setInterval(async () => {
-      if (!sessionTokenRef.current || document.hidden) return;
+    const onOffline = () => {
+      setConnState("reconnecting");
+    };
+    const onOnline = async () => {
+      setConnState("reconnecting");
+      if (!sessionTokenRef.current) return;
       try {
         const res = await chatFetch<SessionPayload>("/api/chat/sync");
         if (res.stats) setStats(res.stats);
+        setConnState("connected");
         if (res.status === "matched" && res.partner) {
           applyMatchedState({
             partner: res.partner,
@@ -768,20 +995,140 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
             senderTag: res.senderTag,
             messages: res.messages,
           });
+        } else if (res.status === "waiting") {
+          if (typeof res.secondsWaiting === "number") setWaitSeconds(res.secondsWaiting);
+          if (typeof res.aiFallbackAfterSec === "number") setAiFallbackSec(res.aiFallbackAfterSec);
+        }
+      } catch {
+        setConnState("disconnected");
+      }
+    };
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [applyMatchedState, chatFetch]);
+
+  // Waiting safety poll + server-authoritative countdown -> automatic AI partner activation
+  useEffect(() => {
+    if (phase !== "waiting") return;
+    let active = true;
+
+    const tryActivateAi = async () => {
+      if (!active || !sessionTokenRef.current || aiActivatingRef.current) return;
+      if (Date.now() < aiRetryAfterRef.current) return;
+      aiActivatingRef.current = true;
+      setAiJoining(true);
+      try {
+        const aiRes = await chatFetch<AiActivateResponse>("/api/chat/ai/activate", {
+          method: "POST",
+          body: JSON.stringify({ preferredLanguage: preferredLang }),
+        });
+        if (!active) return;
+        if (aiRes.status === "matched_human" && aiRes.humanMatch?.partner) {
+          applyMatchedState({
+            partner: aiRes.humanMatch.partner,
+            channelName: aiRes.humanMatch.channelName,
+            senderTag: aiRes.humanMatch.senderTag,
+            messages: aiRes.humanMatch.messages,
+          });
+          return;
+        }
+        if (aiRes.activated && aiRes.status === "matched_ai" && aiRes.aiToken) {
+          applyAiMatchedState(aiRes);
+          return;
+        }
+        if (aiRes.status === "waiting" && aiRes.secondsRemaining > 0) {
+          setWaitSeconds(Math.max(0, aiRes.aiFallbackAfterSec - aiRes.secondsRemaining));
+        }
+      } catch {
+        if (!active) return;
+        // Never invent a fake AI message — keep searching for a real human and retry after 15s
+        aiRetryAfterRef.current = Date.now() + 15_000;
+        showBanner("warning", copy.aiUnavailableNotice);
+      } finally {
+        if (active) setAiJoining(false);
+        aiActivatingRef.current = false;
+      }
+    };
+
+    const secTimer = setInterval(() => {
+      setWaitSeconds((prev) => {
+        const next = prev + 1;
+        if (next >= aiFallbackSec) {
+          void tryActivateAi();
+        }
+        return next;
+      });
+    }, 1000);
+
+    const pollTimer = setInterval(async () => {
+      if (!sessionTokenRef.current || document.hidden) return;
+      try {
+        const res = await chatFetch<SessionPayload>("/api/chat/sync");
+        if (!active) return;
+        if (res.stats) setStats(res.stats);
+        if (typeof res.aiFallbackAfterSec === "number") setAiFallbackSec(res.aiFallbackAfterSec);
+        if (res.status === "matched" && res.partner) {
+          applyMatchedState({
+            partner: res.partner,
+            channelName: res.channelName,
+            senderTag: res.senderTag,
+            messages: res.messages,
+          });
+          return;
+        }
+        if (typeof res.secondsWaiting === "number") {
+          setWaitSeconds(res.secondsWaiting);
+          if (res.secondsWaiting >= (res.aiFallbackAfterSec ?? aiFallbackSec)) {
+            void tryActivateAi();
+          }
         }
       } catch {
         // Ignore transient poll errors
       }
-    }, 4000);
+    }, 3500);
+
     return () => {
+      active = false;
       clearInterval(secTimer);
       clearInterval(pollTimer);
     };
-  }, [applyMatchedState, chatFetch, phase]);
+  }, [aiFallbackSec, applyAiMatchedState, applyMatchedState, chatFetch, copy.aiUnavailableNotice, phase, preferredLang, showBanner]);
 
-  // HTTP sync fallback ONLY when Realtime Broadcast is unavailable (e.g., local preview without Supabase keys)
+  // Background read-only human match check while chatting with AI Partner
   useEffect(() => {
-    if (phase !== "matched" || chatConfig?.realtimeEnabled) return;
+    if (phase !== "matched" || partner?.partnerType !== "ai") return;
+    let active = true;
+    const checkHuman = async () => {
+      if (!sessionTokenRef.current || document.hidden) return;
+      try {
+        const res = await chatFetch<HumanPeekResponse>("/api/chat/ai/check-human", {
+          method: "POST",
+          body: JSON.stringify({ preferredLanguage: preferredLang }),
+        });
+        if (!active) return;
+        if (res.available && res.preview) {
+          setHumanAvailable(res.preview);
+        } else {
+          setHumanAvailable(null);
+        }
+      } catch {
+        // Ignore transient peek errors
+      }
+    };
+    const timer = setInterval(() => void checkHuman(), 7000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [chatFetch, partner?.partnerType, phase, preferredLang]);
+
+  // HTTP sync fallback ONLY for human chats when Realtime Broadcast is unavailable
+  useEffect(() => {
+    if (phase !== "matched" || partner?.partnerType === "ai" || chatConfig?.realtimeEnabled) return;
     const pollTimer = setInterval(async () => {
       if (!sessionTokenRef.current || document.hidden) return;
       try {
@@ -801,7 +1148,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
       }
     }, 2500);
     return () => clearInterval(pollTimer);
-  }, [appendMessageUnique, chatConfig?.realtimeEnabled, chatFetch, phase]);
+  }, [appendMessageUnique, chatConfig?.realtimeEnabled, chatFetch, partner?.partnerType, phase]);
 
   // Auto-scroll messages
   useEffect(() => {
@@ -813,6 +1160,9 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
     setEndedReason(null);
     setMessages([]);
     setWaitSeconds(0);
+    setAiJoining(false);
+    aiRetryAfterRef.current = 0;
+    endAiSessionSilently();
     try {
       if (!sessionTokenRef.current) {
         await ensureSession(preferredLang);
@@ -822,6 +1172,8 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
         body: JSON.stringify({ preferredLanguage: preferredLang }),
       });
       if (res.stats) setStats(res.stats);
+      if (typeof res.aiFallbackAfterSec === "number") setAiFallbackSec(res.aiFallbackAfterSec);
+      if (typeof res.secondsWaiting === "number") setWaitSeconds(res.secondsWaiting);
       if (res.status === "matched" && res.partner) {
         applyMatchedState({
           partner: res.partner,
@@ -843,6 +1195,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
   };
 
   const handleCancelWait = async () => {
+    cancelInFlightAi();
     setPhase("lobby");
     setWaitSeconds(0);
     try {
@@ -856,42 +1209,108 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
     }
   };
 
-  const handleSendMessage = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const content = draft.trim();
-    if (!content || phase !== "matched" || sending) return;
+  const sendMessageWithId = async (content: string, msgId: string, isRetry = false) => {
+    if (!content || phase !== "matched") return;
+    const isAi = partner?.partnerType === "ai" && Boolean(aiTokenRef.current);
+
+    if (!isRetry) {
+      setDraft("");
+      appendMessageUnique({
+        id: msgId,
+        sender: "self",
+        content,
+        createdAt: new Date().toISOString(),
+        delivery: "sending",
+      });
+    } else {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, delivery: "sending" } : m))
+      );
+    }
+
     setSending(true);
     try {
-      const res = await chatFetch<{ ok: boolean; message: ChatMessageItem }>("/api/chat/message", {
-        method: "POST",
-        body: JSON.stringify({ content, clientMsgId: createUuid() }),
-      });
-      setDraft("");
-      if (res.message) appendMessageUnique(res.message);
-      if (isTypingSentRef.current) {
-        isTypingSentRef.current = false;
-        void chatFetch("/api/chat/typing", { method: "POST", body: JSON.stringify({ isTyping: false }) }).catch(() => null);
+      if (isAi) {
+        const controller = new AbortController();
+        aiAbortRef.current = controller;
+        setPartnerTyping(true);
+        const history = messages
+          .filter((m) => (m.sender === "self" || m.sender === "partner") && m.id !== msgId && m.delivery !== "failed")
+          .slice(-14)
+          .map((m) => ({
+            role: (m.sender === "self" ? "user" : "assistant") as "user" | "assistant",
+            content: m.content,
+          }));
+        const res = await chatFetch<AiMessageResponse>("/api/chat/ai/message", {
+          method: "POST",
+          body: JSON.stringify({
+            aiToken: aiTokenRef.current,
+            content,
+            clientMsgId: msgId,
+            history,
+          }),
+          signal: controller.signal,
+        });
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msgId ? { ...m, delivery: "sent" } : m))
+        );
+        if (res.aiMessage) {
+          appendMessageUnique({ ...res.aiMessage, partnerType: "ai" });
+        }
+      } else {
+        const res = await chatFetch<{ ok: boolean; message: ChatMessageItem }>("/api/chat/message", {
+          method: "POST",
+          body: JSON.stringify({ content, clientMsgId: msgId }),
+        });
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId
+              ? { ...(res.message || m), delivery: "sent" }
+              : m
+          )
+        );
+        if (isTypingSentRef.current) {
+          isTypingSentRef.current = false;
+          void chatFetch("/api/chat/typing", { method: "POST", body: JSON.stringify({ isTyping: false }) }).catch(() => null);
+        }
       }
     } catch (err) {
-      const e = err as Error & { warning?: string; roomEnded?: boolean };
+      if (err instanceof Error && err.name === "AbortError") return;
+      const e = err as Error & { warning?: string; roomEnded?: boolean; switchedToHuman?: boolean };
       if (e.warning) {
+        setMessages((prev) => prev.filter((m) => m.id !== msgId));
         showBanner("warning", e.warning);
       } else if (e.roomEnded) {
+        endAiSessionSilently();
         teardownRoomChannel();
         setMessages([]);
         setEndedReason("left");
         setPhase("ended");
       } else {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msgId ? { ...m, delivery: "failed" } : m))
+        );
         showBanner("error", e.message || "Unable to send message right now.");
       }
     } finally {
+      if (isAi) {
+        setPartnerTyping(false);
+        aiAbortRef.current = null;
+      }
       setSending(false);
     }
   };
 
+  const handleSendMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const content = draft.trim();
+    if (!content || phase !== "matched" || sending) return;
+    await sendMessageWithId(content, createUuid(), false);
+  };
+
   const handleDraftChange = (value: string) => {
     setDraft(value);
-    if (phase !== "matched" || !chatConfig?.realtimeEnabled) return;
+    if (phase !== "matched" || partner?.partnerType === "ai" || !chatConfig?.realtimeEnabled) return;
     if (value.trim() && !isTypingSentRef.current) {
       isTypingSentRef.current = true;
       void chatFetch("/api/chat/typing", { method: "POST", body: JSON.stringify({ isTyping: true }) }).catch(() => null);
@@ -906,6 +1325,8 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
   };
 
   const handleEndChat = async () => {
+    const wasAi = partner?.partnerType === "ai";
+    endAiSessionSilently();
     teardownRoomChannel();
     setMessages([]);
     setDraft("");
@@ -913,11 +1334,52 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
     setPartnerReconnecting(false);
     setEndedReason("ended");
     setPhase("ended");
-    await chatFetch("/api/chat/end", { method: "POST", body: JSON.stringify({}) }).catch(() => null);
+    if (!wasAi) {
+      await chatFetch("/api/chat/end", { method: "POST", body: JSON.stringify({}) }).catch(() => null);
+    }
+  };
+
+  const handleConfirmSwitchToHuman = async () => {
+    const aiToken = aiTokenRef.current ?? undefined;
+    setSwitchingToHuman(true);
+    setSwitchConfirmOpen(false);
+    cancelInFlightAi();
+    aiTokenRef.current = null;
+    setHumanAvailable(null);
+    setPartnerTyping(false);
+    setMessages([]);
+    setDraft("");
+    setWaitSeconds(0);
+    aiRetryAfterRef.current = 0;
+
+    try {
+      const res = await chatFetch<SessionPayload>("/api/chat/ai/switch-human", {
+        method: "POST",
+        body: JSON.stringify({ aiToken, preferredLanguage: preferredLang }),
+      });
+      if (res.stats) setStats(res.stats);
+      if (res.status === "matched" && res.partner) {
+        applyMatchedState({
+          partner: res.partner,
+          channelName: res.channelName,
+          senderTag: res.senderTag,
+          messages: res.messages,
+        });
+      } else {
+        setPhase("waiting");
+      }
+    } catch (err) {
+      showBanner("error", (err as Error).message || "Unable to switch to human chat right now.");
+      setPhase("lobby");
+    } finally {
+      setSwitchingToHuman(false);
+    }
   };
 
   const handleNextPartner = async () => {
     setBanner(null);
+    const wasAi = partner?.partnerType === "ai";
+    endAiSessionSilently();
     teardownRoomChannel();
     setDraft("");
     setMessages([]);
@@ -925,14 +1387,16 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
     setPartnerReconnecting(false);
     setEndedReason(null);
     setWaitSeconds(0);
+    aiRetryAfterRef.current = 0;
     setPhase("waiting");
 
     try {
-      const res = await chatFetch<SessionPayload>("/api/chat/next", {
+      const res = await chatFetch<SessionPayload>(wasAi ? "/api/chat/queue/join" : "/api/chat/next", {
         method: "POST",
         body: JSON.stringify({ preferredLanguage: preferredLang }),
       });
       if (res.stats) setStats(res.stats);
+      if (typeof res.aiFallbackAfterSec === "number") setAiFallbackSec(res.aiFallbackAfterSec);
       if (res.status === "matched" && res.partner) {
         applyMatchedState({
           partner: res.partner,
@@ -948,6 +1412,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
   };
 
   const handleBlockUser = async () => {
+    endAiSessionSilently();
     teardownRoomChannel();
     setDraft("");
     setMessages([]);
@@ -992,6 +1457,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
 
   const handleLeave = () => {
     const token = sessionTokenRef.current;
+    endAiSessionSilently();
     teardownAllChannels();
     sessionTokenRef.current = null;
     if (token) {
@@ -1075,7 +1541,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
             ) : (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-400/25 border border-rose-200/40 px-3 py-1 text-rose-50">
                 <WifiOff className="h-3.5 w-3.5" />
-                Offline
+                {copy.offlineLabel}
               </span>
             )}
           </div>
@@ -1179,28 +1645,36 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
           </div>
         )}
 
-        {/* Phase 2: Honest Waiting Queue */}
+        {/* Phase 2: Human-First Waiting Queue with Server-Authoritative Countdown */}
         {phase === "waiting" && (
           <div className="flex-1 flex flex-col items-center justify-center p-6 sm:p-10 text-center">
             <div className="relative flex h-28 w-28 items-center justify-center mb-6">
               <span className="absolute inset-0 rounded-full border-2 border-cyan-400/50 animate-ping" />
               <span className="absolute inset-2 rounded-full border-2 border-violet-500/50 animate-pulse" />
               <div className="relative flex h-16 w-16 items-center justify-center rounded-full bg-gradient-to-br from-[#2b4eff] via-[#7c3aed] to-[#ec4899] text-white shadow-xl">
-                <Globe className="h-8 w-8 animate-spin" style={{ animationDuration: "8s" }} />
+                {aiJoining ? (
+                  <Bot className="h-8 w-8 animate-pulse" />
+                ) : (
+                  <Globe className="h-8 w-8 animate-spin" style={{ animationDuration: "8s" }} />
+                )}
               </div>
             </div>
 
             <h2 className="font-display text-xl sm:text-2xl font-extrabold text-[#0c2b8f] dark:text-white">
-              {copy.waitingTitle}
+              {aiJoining ? copy.aiJoining : copy.waitingTitle}
             </h2>
             <p className="mt-2 max-w-md text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              {copy.waitingDesc}
+              {aiJoining
+                ? copy.waitingDesc
+                : copy.countdownHint.replace("{s}", String(Math.max(0, aiFallbackSec - waitSeconds)))}
             </p>
 
             <div className="mt-5 inline-flex items-center gap-2 rounded-full bg-blue-50 dark:bg-white/10 border border-blue-200/80 dark:border-white/15 px-4 py-1.5 text-xs font-bold text-[#0c2b8f] dark:text-cyan-200">
               <Clock className="h-3.5 w-3.5" />
               <span>
-                {Math.floor(waitSeconds / 60)}:{String(waitSeconds % 60).padStart(2, "0")}
+                {waitSeconds < aiFallbackSec
+                  ? `${Math.max(0, aiFallbackSec - waitSeconds)}s`
+                  : `${Math.floor(waitSeconds / 60)}:${String(waitSeconds % 60).padStart(2, "0")}`}
               </span>
             </div>
 
@@ -1215,26 +1689,52 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
           </div>
         )}
 
-        {/* Phase 3: Active 1-to-1 Chat */}
+        {/* Phase 3: Active 1-to-1 Chat (Human OR Transparent Iqraful AI Partner) */}
         {phase === "matched" && partner && (
           <div className="flex-1 flex flex-col min-h-0">
             <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-blue-200/60 dark:border-white/10 bg-white/75 dark:bg-slate-900/50 px-4 py-3">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 via-indigo-600 to-fuchsia-600 text-white font-display font-bold text-sm shadow-md">
-                  {partnerFlag || <Globe className="h-5 w-5" />}
+                <div
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl text-white font-display font-bold text-sm shadow-md ${
+                    partner.partnerType === "ai"
+                      ? "bg-gradient-to-br from-fuchsia-500 via-violet-600 to-cyan-500"
+                      : "bg-gradient-to-br from-sky-500 via-indigo-600 to-fuchsia-600"
+                  }`}
+                >
+                  {partner.partnerType === "ai" ? (
+                    <Bot className="h-5 w-5" />
+                  ) : (
+                    partnerFlag || <Globe className="h-5 w-5" />
+                  )}
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-display text-sm sm:text-base font-extrabold text-[#0c1d52] dark:text-white truncate">
                       {partner.alias}
                     </span>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-blue-100/90 dark:bg-white/10 px-2 py-0.5 text-[11px] font-bold text-[#0c2b8f] dark:text-cyan-200">
-                      <Globe className="h-3 w-3" />
-                      {partner.countryLabel}
-                    </span>
+                    {partner.partnerType === "ai" ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-violet-100 dark:bg-violet-500/20 border border-violet-300/70 dark:border-violet-400/30 px-2 py-0.5 text-[11px] font-bold text-violet-800 dark:text-violet-200">
+                        <Sparkles className="h-3 w-3" />
+                        {copy.aiBadge}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-blue-100/90 dark:bg-white/10 px-2 py-0.5 text-[11px] font-bold text-[#0c2b8f] dark:text-cyan-200">
+                        <Globe className="h-3 w-3" />
+                        {partner.countryLabel}
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11px] font-semibold flex items-center gap-1.5 text-emerald-600 dark:text-emerald-300">
-                    {partnerReconnecting ? (
+                    {partner.partnerType === "ai" ? (
+                      <>
+                        <span className="h-1.5 w-1.5 rounded-full bg-violet-500" />
+                        <span className="text-violet-700 dark:text-violet-200">{copy.aiPartnerConnected}</span>
+                        <span className="hidden sm:inline text-slate-400 dark:text-slate-500">·</span>
+                        <span className="hidden sm:inline text-slate-500 dark:text-slate-400 font-medium">
+                          {copy.aiBackgroundSearching}
+                        </span>
+                      </>
+                    ) : partnerReconnecting ? (
                       <span className="text-amber-600 dark:text-amber-300 inline-flex items-center gap-1">
                         <Loader2 className="h-3 w-3 animate-spin" />
                         {copy.partnerReconnecting}
@@ -1250,6 +1750,16 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
+                {partner.partnerType === "ai" && humanAvailable && (
+                  <button
+                    type="button"
+                    onClick={() => setSwitchConfirmOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-emerald-600 to-teal-600 px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white shadow hover:brightness-110 transition"
+                  >
+                    <UserCheck className="h-3.5 w-3.5" />
+                    <span>{copy.switchToHuman}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleNextPartner()}
@@ -1266,24 +1776,28 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
                   <UserX className="h-3.5 w-3.5" />
                   <span>{copy.endChat}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void handleBlockUser()}
-                  className="inline-flex items-center gap-1 rounded-full border border-amber-300/80 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold text-amber-800 dark:text-amber-200 hover:brightness-95 transition"
-                  title={copy.block}
-                >
-                  <Ban className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">{copy.block}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setReportOpen(true)}
-                  className="inline-flex items-center gap-1 rounded-full border border-rose-300/80 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold text-rose-700 dark:text-rose-200 hover:brightness-95 transition"
-                  title={copy.report}
-                >
-                  <Flag className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">{copy.report}</span>
-                </button>
+                {partner.partnerType !== "ai" && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleBlockUser()}
+                      className="inline-flex items-center gap-1 rounded-full border border-amber-300/80 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold text-amber-800 dark:text-amber-200 hover:brightness-95 transition"
+                      title={copy.block}
+                    >
+                      <Ban className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">{copy.block}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReportOpen(true)}
+                      className="inline-flex items-center gap-1 rounded-full border border-rose-300/80 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold text-rose-700 dark:text-rose-200 hover:brightness-95 transition"
+                      title={copy.report}
+                    >
+                      <Flag className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">{copy.report}</span>
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={handleLeave}
@@ -1296,6 +1810,44 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
               </div>
             </div>
 
+            {/* Connection lost inline banner */}
+            {connState === "reconnecting" && (
+              <div className="flex items-center gap-2 border-b border-amber-200 dark:border-amber-800/50 bg-amber-50 dark:bg-amber-950/40 px-4 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                <span>{copy.connectionLostBanner}</span>
+              </div>
+            )}
+
+            {/* Background Human Partner Found notification (requires explicit user confirmation!) */}
+            {partner.partnerType === "ai" && humanAvailable && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/90 dark:bg-emerald-950/45 px-4 py-2.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900 dark:text-emerald-100">
+                  <UserCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-300 shrink-0" />
+                  <span>
+                    <strong>{copy.humanFoundTitle}</strong>{" "}
+                    {copy.humanFoundSub.replace("{c}", humanAvailable.countryLabel)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSwitchConfirmOpen(true)}
+                    disabled={switchingToHuman}
+                    className="rounded-full bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 transition"
+                  >
+                    {copy.switchToHuman}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHumanAvailable(null)}
+                    className="rounded-full border border-emerald-300 dark:border-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200"
+                  >
+                    {copy.stayWithAi}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3 max-h-[420px]">
               {messages.length === 0 && (
                 <p className="text-center text-xs text-slate-500 dark:text-slate-400 py-8">
@@ -1307,8 +1859,18 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
                 if (msg.sender === "system") {
                   return (
                     <div key={msg.id} className="flex justify-center">
-                      <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-50/90 dark:bg-white/[0.07] border border-blue-200/70 dark:border-white/10 px-3.5 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 text-center">
-                        <ShieldCheck className="h-3.5 w-3.5 text-blue-600 dark:text-cyan-300 shrink-0" />
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1 text-[11px] font-semibold text-center ${
+                          msg.partnerType === "ai"
+                            ? "bg-violet-50/90 dark:bg-violet-950/35 border-violet-200/80 dark:border-violet-700/40 text-violet-800 dark:text-violet-200"
+                            : "bg-blue-50/90 dark:bg-white/[0.07] border-blue-200/70 dark:border-white/10 text-slate-600 dark:text-slate-300"
+                        }`}
+                      >
+                        {msg.partnerType === "ai" ? (
+                          <Bot className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300 shrink-0" />
+                        ) : (
+                          <ShieldCheck className="h-3.5 w-3.5 text-blue-600 dark:text-cyan-300 shrink-0" />
+                        )}
                         <span>{msg.content}</span>
                       </span>
                     </div>
@@ -1320,14 +1882,42 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
                   <div key={msg.id} className={`flex flex-col ${isSelf ? "items-end" : "items-start"}`}>
                     <div className="mb-1 flex items-center gap-1.5 px-1 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
                       <span>{isSelf ? copy.youLabel : partner.alias}</span>
+                      {!isSelf && msg.partnerType === "ai" && (
+                        <span className="rounded bg-violet-100 dark:bg-violet-500/20 px-1 py-px text-[9px] font-bold text-violet-700 dark:text-violet-200">
+                          {copy.aiBadge}
+                        </span>
+                      )}
                       <span>·</span>
                       <span>{formatTime(msg.createdAt)}</span>
+                      {isSelf && msg.delivery === "sending" && (
+                        <span className="inline-flex items-center gap-0.5 text-blue-600 dark:text-cyan-300">
+                          · <Loader2 className="h-2.5 w-2.5 animate-spin" /> {copy.msgSending}
+                        </span>
+                      )}
+                      {isSelf && msg.delivery === "sent" && (
+                        <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-300">
+                          · <Check className="h-2.5 w-2.5" /> {copy.msgSent}
+                        </span>
+                      )}
+                      {isSelf && msg.delivery === "failed" && (
+                        <button
+                          type="button"
+                          onClick={() => void sendMessageWithId(msg.content, msg.id, true)}
+                          className="inline-flex items-center gap-0.5 font-bold text-rose-600 dark:text-rose-400 hover:underline"
+                        >
+                          · {copy.msgFailedRetry}
+                        </button>
+                      )}
                     </div>
                     <div
                       className={`max-w-[82%] sm:max-w-[70%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words shadow-sm ${
                         isSelf
-                          ? "bg-gradient-to-r from-[#2b4eff] via-[#5b3ff5] to-[#8b2ef5] text-white rounded-ee-md"
-                          : "bg-white/95 dark:bg-white/10 border border-blue-200/70 dark:border-white/15 text-[#0c1d52] dark:text-slate-100 rounded-es-md"
+                          ? msg.delivery === "failed"
+                            ? "bg-rose-600 text-white rounded-ee-md"
+                            : "bg-gradient-to-r from-[#2b4eff] via-[#5b3ff5] to-[#8b2ef5] text-white rounded-ee-md"
+                          : msg.partnerType === "ai"
+                            ? "bg-violet-50/95 dark:bg-violet-950/45 border border-violet-200/80 dark:border-violet-500/30 text-[#0c1d52] dark:text-slate-100 rounded-es-md"
+                            : "bg-white/95 dark:bg-white/10 border border-blue-200/70 dark:border-white/15 text-[#0c1d52] dark:text-slate-100 rounded-es-md"
                       }`}
                     >
                       {msg.content}
@@ -1344,7 +1934,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
                     <span className="h-1.5 w-1.5 rounded-full bg-current animate-bounce" style={{ animationDelay: "240ms" }} />
                   </span>
                   <span>
-                    {partner.alias} {copy.typing}
+                    {partner.alias} {partner.partnerType === "ai" ? copy.aiTyping : copy.typing}
                   </span>
                 </div>
               )}
@@ -1421,6 +2011,54 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
           </div>
         )}
       </div>
+
+      {/* Switch to Human Confirmation Modal (never terminates AI chat without user consent) */}
+      {switchConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="iq-card w-full max-w-sm rounded-3xl overflow-hidden">
+            <div className="iq-assistant-header flex items-center justify-between px-5 py-3.5 text-white">
+              <h2 className="font-display text-base font-bold flex items-center gap-2">
+                <UserCheck className="h-4 w-4" />
+                <span>{copy.switchConfirmTitle}</span>
+              </h2>
+              <button
+                type="button"
+                onClick={() => setSwitchConfirmOpen(false)}
+                className="rounded-full p-1 hover:bg-white/20"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                {copy.switchConfirmDesc}
+              </p>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSwitchConfirmOpen(false)}
+                  className="rounded-full border border-slate-300 dark:border-white/20 px-4 py-2 text-xs font-bold text-slate-700 dark:text-slate-200"
+                >
+                  {copy.stayWithAi}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleConfirmSwitchToHuman()}
+                  disabled={switchingToHuman}
+                  className="rounded-full bg-gradient-to-r from-emerald-600 to-teal-600 px-5 py-2 text-xs font-bold text-white shadow hover:brightness-110 transition disabled:opacity-60"
+                >
+                  {switchingToHuman ? copy.connecting : copy.switchConfirmBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Report Modal */}
       {reportOpen && (

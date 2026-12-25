@@ -18,6 +18,13 @@ import {
   verifySessionToken,
   type ChatLanguage,
 } from "./anonChatService.ts";
+import {
+  activateAiPartner,
+  checkHumanMatchAvailable,
+  endAiChatSession,
+  sendAiChatMessage,
+  switchFromAiToHuman,
+} from "./anonChatHybrid.ts";
 
 // Lightweight per-IP rate limiter for session bootstrap (hashed IP only, never stored in DB)
 const sessionBootBuckets = new Map<string, number[]>();
@@ -310,6 +317,122 @@ export function createAnonChatRouter(): Router {
       // Best-effort cleanup
     }
     return res.json({ ok: true });
+  });
+
+  // -------------------------------------------------------------------------
+  // Human + AI Hybrid Random Chat Routes (Server-Authoritative, Zero DB Change)
+  // -------------------------------------------------------------------------
+  router.post("/ai/activate", async (req: Request, res: Response) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    const parsed = queueSchema.safeParse(req.body ?? {});
+    const lang = (parsed.success ? parsed.data.preferredLanguage : "any") as ChatLanguage;
+    try {
+      const result = await activateAiPartner(sid, lang);
+      if (result.status === "matched_human" && result.humanMatch) {
+        const senderTag = result.humanMatch.channelName
+          ? computeSenderTag(result.humanMatch.channelName, sid)
+          : "";
+        return res.json({
+          ...result,
+          humanMatch: { ...result.humanMatch, senderTag },
+        });
+      }
+      return res.json(result);
+    } catch (err) {
+      const e = err as Error & { status?: number };
+      return res.status(e.status || 503).json({
+        error: e.message || "AI chat partner is temporarily unavailable.",
+      });
+    }
+  });
+
+  const aiHistoryItemSchema = z.object({
+    role: z.enum(["user", "assistant"]),
+    content: z.string().min(1).max(1000),
+  });
+  const aiMessageSchema = z.object({
+    aiToken: z.string().min(20).max(1500),
+    content: z.string().min(1).max(1200),
+    clientMsgId: z.string().max(80).optional(),
+    history: z.array(aiHistoryItemSchema).max(20).optional(),
+  });
+
+  router.post("/ai/message", async (req: Request, res: Response) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    const parsed = aiMessageSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Please enter a valid message (1–1000 characters)." });
+    }
+    try {
+      const result = await sendAiChatMessage({
+        sessionId: sid,
+        aiToken: parsed.data.aiToken,
+        content: parsed.data.content,
+        history: parsed.data.history,
+        clientMsgId: parsed.data.clientMsgId,
+      });
+      return res.json(result);
+    } catch (err) {
+      const e = err as Error & {
+        status?: number;
+        warning?: string;
+        roomEnded?: boolean;
+        switchedToHuman?: boolean;
+      };
+      return res.status(e.status || 503).json({
+        error: e.message || "Unable to get a reply from AI Chat Partner.",
+        warning: e.warning,
+        roomEnded: e.roomEnded,
+        switchedToHuman: e.switchedToHuman,
+      });
+    }
+  });
+
+  router.post("/ai/check-human", async (req: Request, res: Response) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    const parsed = queueSchema.safeParse(req.body ?? {});
+    const lang = (parsed.success ? parsed.data.preferredLanguage : "any") as ChatLanguage;
+    try {
+      const result = await checkHumanMatchAvailable(sid, lang);
+      return res.json(result);
+    } catch {
+      return res.json({ available: false, waitingCount: 0 });
+    }
+  });
+
+  const aiSwitchSchema = z.object({
+    aiToken: z.string().max(1500).optional(),
+    preferredLanguage: langSchema,
+  });
+
+  router.post("/ai/switch-human", async (req: Request, res: Response) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Chat session not initialized." });
+    const parsed = aiSwitchSchema.safeParse(req.body ?? {});
+    const lang = (parsed.success ? parsed.data.preferredLanguage : "any") as ChatLanguage;
+    try {
+      const data = await switchFromAiToHuman({
+        sessionId: sid,
+        aiToken: parsed.success ? parsed.data.aiToken : undefined,
+        preferredLanguage: lang,
+      });
+      const senderTag = data.channelName ? computeSenderTag(data.channelName, sid) : "";
+      return res.json({ ...data, senderTag });
+    } catch (err) {
+      const msg = (err as Error).message || "";
+      if (msg.startsWith("RATE_LIMIT:")) return res.status(429).json({ error: msg.slice(11) });
+      return res.status(500).json({ error: "Unable to switch to human chat right now." });
+    }
+  });
+
+  router.post("/ai/end", (req: Request, res: Response) => {
+    const sid = verifySessionToken(readToken(req));
+    if (!sid) return res.status(401).json({ error: "Unauthorized" });
+    const aiToken = typeof req.body?.aiToken === "string" ? req.body.aiToken : undefined;
+    return res.json(endAiChatSession(sid, aiToken));
   });
 
   return router;

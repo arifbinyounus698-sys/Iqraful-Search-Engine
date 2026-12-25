@@ -1,4 +1,4 @@
-import { GoogleGenAI } from "@google/genai";
+import type { GoogleGenAI } from "@google/genai";
 import {
   CooldownSkipError,
   classifyAiError,
@@ -200,12 +200,13 @@ export function getLastGeminiError(): string | null {
   return lastGeminiErrorMessage;
 }
 
-export function getGeminiClient(): GoogleGenAI {
+export async function getGeminiClient(): Promise<GoogleGenAI> {
   if (!isGeminiConfigured()) {
     throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
   if (!cachedClient) {
-    cachedClient = new GoogleGenAI({
+    const { GoogleGenAI: GoogleGenAICtor } = await import("@google/genai");
+    cachedClient = new GoogleGenAICtor({
       apiKey: process.env.GEMINI_API_KEY,
       httpOptions: { headers: { "User-Agent": "aistudio-build" } },
     });
@@ -338,7 +339,7 @@ export async function runAiSearch(params: {
   if (isGeminiInQuotaCooldown()) {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const mode: AiMode = params.mode ?? "overview";
   const originalQuery = normalizeQueryUnicode(params.query);
   const detection = resolveResponseLanguage({
@@ -417,7 +418,7 @@ export async function runVisionSearch(params: {
   if (isGeminiInQuotaCooldown()) {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const cleanPrompt = params.prompt ? normalizeQueryUnicode(params.prompt) : "";
   const detection = resolveResponseLanguage({
     query: cleanPrompt,
@@ -469,7 +470,7 @@ export async function runGroundedWebSearch(query: string, language = "en") {
   if (isGeminiInQuotaCooldown()) {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const originalQuery = normalizeQueryUnicode(query);
   const detection = resolveResponseLanguage({ query: originalQuery, uiLanguage: language });
   const langName = LANG_NAMES[detection.explicitTargetLanguage ?? detection.language] ?? "English";
@@ -518,7 +519,7 @@ export async function runDocumentSummary(params: {
   if (isGeminiInQuotaCooldown()) {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const detection = resolveResponseLanguage({
     query: params.title,
     uiLanguage: params.language,
@@ -582,7 +583,7 @@ export async function runGroundedShoppingSearch(query: string, language = "en") 
   if (isGeminiInQuotaCooldown()) {
     throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const originalQuery = normalizeQueryUnicode(query);
   const detection = resolveResponseLanguage({ query: originalQuery, uiLanguage: language });
   const langName = LANG_NAMES[detection.explicitTargetLanguage ?? detection.language] ?? "English";
@@ -610,4 +611,49 @@ export async function runGroundedShoppingSearch(query: string, language = "en") 
     citations: extractCitations(interaction),
     model: GEMINI_MODEL,
   };
+}
+
+export async function runGeminiChatReply(params: {
+  systemInstruction: string;
+  userPrompt: string;
+  history?: Array<{ role: "user" | "assistant"; content: string }>;
+  timeoutMs?: number;
+}): Promise<{ answer: string; model: string }> {
+  if (isGeminiInQuotaCooldown()) {
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
+  }
+  const ai = await getGeminiClient();
+  const transcript = (params.history ?? [])
+    .slice(-14)
+    .map((m) => `${m.role === "user" ? "User" : "Iqraful AI Chat Partner"}: ${m.content}`)
+    .join("\n");
+  const fullInput = transcript
+    ? `Conversation so far:\n${transcript}\n\nLatest user message:\n${params.userPrompt}`
+    : params.userPrompt;
+
+  const ac = new AbortController();
+  const timeoutMs = Math.max(2500, Math.min(params.timeoutMs ?? 9000, 12000));
+  const timer = setTimeout(() => ac.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        input: fullInput,
+        system_instruction: params.systemInstruction,
+        generation_config: { thinking_level: "low" },
+        store: false,
+      },
+      { signal: ac.signal, maxRetries: 0 }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  clearGeminiCooldownState();
+
+  const answer = (interaction.output_text ?? "").trim();
+  if (!answer) {
+    throw new Error("Gemini returned an empty chat reply.");
+  }
+  return { answer, model: GEMINI_MODEL };
 }

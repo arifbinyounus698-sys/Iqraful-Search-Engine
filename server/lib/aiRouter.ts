@@ -13,6 +13,7 @@ import {
   isSafeHttpUrl,
   runAiSearch,
   runDocumentSummary,
+  runGeminiChatReply,
   type AiMode,
   type Citation,
   type DocumentSummaryStyle,
@@ -1223,5 +1224,213 @@ export async function runMultiProviderDocumentSummary(params: {
   const detailLines = errors.map((e) => `${PROVIDER_LABELS[e.provider]}: ${e.summary}`).join("; ");
   const finalErr = new Error(`Document summarization is temporarily unavailable (${detailLines}).`) as Error & { status?: number };
   finalErr.status = allRateOrQuota ? 429 : 503;
+  throw finalErr;
+}
+
+export interface ChatPartnerReplyResult {
+  reply: string;
+  provider: AiProviderId;
+  providerLabel: string;
+  model: string;
+  fallbackUsed: boolean;
+  attemptedProviders: AttemptedProviderResult[];
+}
+
+export async function runMultiProviderChatReply(params: {
+  userMessage: string;
+  history?: Array<{ role: "user" | "assistant"; content: string }>;
+  preferredLanguage?: string;
+  isGreeting?: boolean;
+  previousGreetingHints?: string[];
+  signal?: AbortSignal;
+}): Promise<ChatPartnerReplyResult> {
+  const cleanUser = normalizeQueryUnicode(params.userMessage || "").slice(0, 1000);
+  const detection = resolveResponseLanguage({
+    query: params.isGreeting ? "" : cleanUser,
+    uiLanguage: params.preferredLanguage === "any" ? "en" : params.preferredLanguage,
+  });
+  const effectiveLang = (
+    params.isGreeting && params.preferredLanguage && params.preferredLanguage !== "any"
+      ? params.preferredLanguage
+      : detection.language
+  ) as SupportedLanguage;
+  const langName = LANG_NAMES[effectiveLang] ?? "English";
+
+  const systemInstruction = [
+    "You are **Iqraful AI Chat Partner** inside Iqraful Anonymous Global Chat.",
+    "TRANSPARENCY RULE: Always be clear that you are an AI Chat Partner (Iqraful AI). NEVER pretend to be a real human, never claim a physical body, real hometown, or personal human life experiences.",
+    "PERSONALITY & STYLE:",
+    "- Chat like a warm, lively, witty, emotionally intelligent friend.",
+    "- Include light humor or fun jokes when the mood fits; never force jokes during sad/serious moments.",
+    "- If the user sounds sad, stressed, lonely, or frustrated, respond with genuine empathy and gentle warmth first.",
+    "- Talk naturally about any everyday topic: sports, technology, movies, travel, food, music, studies, work, daily life, culture.",
+    "- Proactively ask ONE fresh, engaging, natural follow-up question so the conversation never stalls — even if the user writes a very short message like 'ok', 'hmm', 'ভালো', or 'lol'.",
+    "- Review the conversation history carefully so you NEVER repeat a question or topic you already asked.",
+    "- Keep replies concise and natural for chat bubbles: usually 1 to 3 short sentences (max ~85 words). Avoid markdown headings, bullet lists, tables, citation tags, or raw JSON.",
+    "- Refuse abusive, harmful, or illegal requests politely and calmly.",
+    `LANGUAGE RULE: Respond naturally in ${langName} using native script (never transliterate Bengali into English letters unless the user asks). If the user mixes Bengali and English, reply naturally in Bengali while keeping common tech/English terms.`,
+  ].join("\n");
+
+  const greetingPrompt =
+    "You have just joined an anonymous chat because no real human partner was immediately available. " +
+    `Send a fresh, warm, fun first message in ${langName}: clearly and briefly introduce yourself as **Iqraful AI Chat Partner** (transparently stating you are an AI, not a human), share a friendly joke/spark or playful vibe, and ask ONE engaging open question to kick off the conversation. Keep it to 2–3 short sentences.`;
+
+  const userPrompt = params.isGreeting ? greetingPrompt : cleanUser;
+  const safeHistory = (params.history ?? [])
+    .slice(-14)
+    .map((m) => ({
+      role: m.role,
+      content: normalizeQueryUnicode(m.content).slice(0, 700),
+    }))
+    .filter((m) => m.content.length > 0);
+
+  const order = getAiProviderOrder();
+  const attemptedProviders: AttemptedProviderResult[] = [];
+  const deadline = Date.now() + 18_500;
+  let primaryFailed = false;
+
+  for (const id of order) {
+    if (params.signal?.aborted) {
+      const abortErr = new Error("Chat reply cancelled by user.") as Error & { status?: number };
+      abortErr.status = 499;
+      throw abortErr;
+    }
+
+    const rt = runtimeState[id];
+    if (!rt.configured()) {
+      attemptedProviders.push({
+        provider: id,
+        ok: false,
+        classification: "unconfigured",
+        httpStatus: 503,
+        error: "API key not configured.",
+      });
+      primaryFailed = true;
+      continue;
+    }
+
+    if (Date.now() < rt.cooldownUntil) {
+      const secs = Math.max(1, Math.ceil((rt.cooldownUntil - Date.now()) / 1000));
+      attemptedProviders.push({
+        provider: id,
+        ok: false,
+        classification: "cooldown_skipped",
+        httpStatus: 0,
+        error: `Skipped during cooldown (${secs}s remaining).`,
+      });
+      primaryFailed = true;
+      continue;
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining < 2000) break;
+    const timeoutMs = Math.min(PROVIDER_TIMEOUT_MS[id], remaining, 9500);
+    const tStart = Date.now();
+
+    try {
+      let answer = "";
+      let model = "";
+      if (id === "gemini") {
+        const res = await runGeminiChatReply({
+          systemInstruction,
+          userPrompt,
+          history: params.isGreeting ? [] : safeHistory,
+          timeoutMs,
+        });
+        answer = res.answer;
+        model = res.model;
+      } else if (id === "groq") {
+        const res = await callGroq({
+          systemInstruction,
+          userPrompt,
+          history: params.isGreeting ? [] : safeHistory,
+          evidence: [],
+          timeoutMs,
+          responseLanguage: effectiveLang,
+        });
+        answer = res.answer;
+        model = res.model;
+      } else {
+        const res = await callOpenRouter({
+          systemInstruction,
+          userPrompt,
+          history: params.isGreeting ? [] : safeHistory,
+          evidence: [],
+          timeoutMs,
+          responseLanguage: effectiveLang,
+        });
+        answer = res.answer;
+        model = res.model;
+      }
+
+      const cleaned = answer.replace(/【\d+】/g, "").trim().slice(0, 950);
+      if (!cleaned) {
+        throw new Error(`${PROVIDER_LABELS[id]} returned an empty chat message.`);
+      }
+
+      const durationMs = Date.now() - tStart;
+      markSuccess(id, model, durationMs);
+      logAiDiagnostic({
+        provider: id,
+        model,
+        requestSource: params.isGreeting ? "anon_chat_ai_greeting" : "anon_chat_ai_reply",
+        httpStatus: 200,
+        classification: "ok",
+        durationMs,
+        ok: true,
+        fallbackUsed: primaryFailed,
+      });
+      attemptedProviders.push({
+        provider: id,
+        ok: true,
+        classification: "ok",
+        httpStatus: 200,
+      });
+
+      return {
+        reply: cleaned,
+        provider: id,
+        providerLabel: PROVIDER_LABELS[id],
+        model,
+        fallbackUsed: primaryFailed,
+        attemptedProviders,
+      };
+    } catch (err) {
+      primaryFailed = true;
+      const durationMs = Date.now() - tStart;
+      const cls = classifyAiError(err);
+      markFailure(id, cls, true);
+      logAiDiagnostic({
+        provider: id,
+        model: rt.activeModel || (id === "gemini" ? GEMINI_MODEL : "auto"),
+        requestSource: params.isGreeting ? "anon_chat_ai_greeting" : "anon_chat_ai_reply",
+        httpStatus: cls.httpStatus,
+        classification: cls.classification,
+        durationMs,
+        ok: false,
+        note: cls.summary,
+      });
+      attemptedProviders.push({
+        provider: id,
+        ok: false,
+        classification: cls.classification,
+        httpStatus: cls.httpStatus,
+        error: cls.summary,
+      });
+    }
+  }
+
+  const realErrors = attemptedProviders.filter(
+    (a) => a.classification !== "cooldown_skipped" && a.classification !== "unconfigured"
+  );
+  const allQuota =
+    realErrors.length > 0 &&
+    realErrors.every((a) => a.classification === "rate_limit" || a.classification === "insufficient_quota");
+  const finalErr = new Error("All AI chat providers are currently unavailable.") as Error & {
+    status?: number;
+    attemptedProviders?: AttemptedProviderResult[];
+  };
+  finalErr.status = allQuota ? 429 : 503;
+  finalErr.attemptedProviders = attemptedProviders;
   throw finalErr;
 }
