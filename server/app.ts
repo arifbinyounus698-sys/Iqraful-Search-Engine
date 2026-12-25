@@ -14,8 +14,11 @@ import {
   handleGeminiError,
   isGeminiConfigured,
   isSafeHttpUrl,
-  runVisionSearch,
 } from "./lib/gemini.ts";
+import {
+  VisualSearchError,
+  runMultiProviderVisualSearch,
+} from "./lib/visualSearch.ts";
 import { LIVE_MODEL, LIVE_VOICES, mintLiveVoiceToken } from "./lib/liveToken.ts";
 import { fetchVerifiedPdfBuffer } from "./lib/pdfProxy.ts";
 import {
@@ -79,7 +82,7 @@ export function createApp() {
     next();
   });
 
-  app.use(express.json({ limit: "6mb" }));
+  app.use(express.json({ limit: "7mb" }));
   app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Response, next: NextFunction) => {
     if (err && (err.type === "entity.parse.failed" || err.status === 400)) {
       return res.status(400).json({ error: "Invalid JSON request body." });
@@ -504,6 +507,8 @@ export function createApp() {
   const visionSchema = z.object({
     imageBase64: z.string().min(20).max(5_000_000),
     mimeType: z.enum(["image/jpeg", "image/png", "image/webp"]),
+    lensImageBase64: z.string().min(20).max(700_000).optional(),
+    lensMimeType: z.enum(["image/jpeg", "image/png", "image/webp"]).optional(),
     prompt: z.string().max(600).optional(),
     language: z.enum(["en", "bn", "ar", "hi", "ur"]).default("en"),
   });
@@ -512,32 +517,80 @@ export function createApp() {
     const start = Date.now();
     const parsed = visionSchema.safeParse(req.body);
     if (!parsed.success) {
-      return res.status(400).json({ error: "Please upload a valid PNG, JPEG, or WebP image (under ~3.5MB)." });
-    }
-    if (!isGeminiConfigured()) {
-      return res.status(503).json({
-        error: "Visual search requires GEMINI_API_KEY configured on the server.",
+      const reqLang =
+        typeof req.body?.language === "string" ? req.body.language : "en";
+      const msgByLang: Record<string, string> = {
+        bn: "অনুগ্রহ করে একটি বৈধ JPEG, PNG অথবা WebP ছবি (সর্বোচ্চ ৩.৫ MB) নির্বাচন করুন।",
+        ar: "يرجى اختيار صورة صالحة بصيغة JPEG أو PNG أو WebP (بحد أقصى 3.5 ميجابايت).",
+        hi: "कृपया एक मान्य JPEG, PNG या WebP छवि (अधिकतम 3.5 MB) चुनें।",
+        ur: "براہ کرم ایک درست JPEG، PNG یا WebP تصویر (زیادہ سے زیادہ 3.5 MB) منتخب کریں۔",
+      };
+      return res.status(400).json({
+        error:
+          msgByLang[reqLang] ||
+          "Please upload a valid PNG, JPEG, or WebP image (under 3.5 MB).",
+        code: "invalid_image",
       });
     }
     try {
-      const result = await runVisionSearch(parsed.data);
+      const result = await runMultiProviderVisualSearch(parsed.data);
       const durationMs = Date.now() - start;
-      logAiDiagnostic({
-        provider: "gemini",
-        model: GEMINI_MODEL,
-        requestSource: "vision_search",
-        httpStatus: 200,
-        classification: "ok",
+      const providerLabel = [
+        result.lensProvider ? "SerpAPI Google Lens" : null,
+        result.visionProvider === "gemini"
+          ? "Gemini Vision"
+          : result.visionProvider === "groq"
+          ? "Groq Vision"
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" + ") || "Visual Search";
+      recordTelemetry({
+        timestamp: new Date().toISOString(),
+        route: "/api/ai/vision",
+        provider: providerLabel,
         durationMs,
         ok: true,
       });
-      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs, ok: true });
       res.json(result);
     } catch (err) {
       const durationMs = Date.now() - start;
-      const mapped = handleGeminiError(err, "vision_search", durationMs);
-      recordTelemetry({ timestamp: new Date().toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs, ok: false, error: mapped.message });
-      res.status(mapped.status).json({ error: mapped.message, classification: mapped.classification });
+      if (err instanceof VisualSearchError) {
+        recordTelemetry({
+          timestamp: new Date().toISOString(),
+          route: "/api/ai/vision",
+          provider: "Visual Search",
+          durationMs,
+          ok: false,
+          error: err.code,
+        });
+        return res.status(err.status).json({
+          error: err.message,
+          code: err.code,
+          attemptedProviders: err.attemptedProviders,
+        });
+      }
+      const reqLang = parsed.data.language;
+      const fallbackMsg: Record<string, string> = {
+        bn: "দুঃখিত, এই মুহূর্তে ভিজ্যুয়াল সার্চ সম্পন্ন করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।",
+        ar: "عذرًا، تعذر إتمام البحث المرئي حاليًا. يرجى المحاولة مرة أخرى.",
+        hi: "क्षमा करें, अभी विज़ुअल सर्च पूरा नहीं हो सका। कृपया फिर से प्रयास करें।",
+        ur: "معذرت، اس وقت ویژول سرچ مکمل نہیں ہو سکا۔ براہ کرم دوبارہ کوشش کریں۔",
+      };
+      recordTelemetry({
+        timestamp: new Date().toISOString(),
+        route: "/api/ai/vision",
+        provider: "Visual Search",
+        durationMs,
+        ok: false,
+        error: "visual_search_internal_error",
+      });
+      return res.status(502).json({
+        error:
+          fallbackMsg[reqLang] ||
+          "Sorry, visual search could not be completed right now. Please try again.",
+        code: "all_failed",
+      });
     }
   });
 

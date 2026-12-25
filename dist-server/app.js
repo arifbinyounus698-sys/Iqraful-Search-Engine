@@ -95,6 +95,34 @@ var categoryCounts = /* @__PURE__ */ new Map();
 var providerCounts = /* @__PURE__ */ new Map();
 var claimedAdminHash = null;
 var revokedTokens = /* @__PURE__ */ new Set();
+var TOKEN_CACHE_TTL_MS = 6e4;
+var TOKEN_CACHE_MAX = 200;
+var tokenUserCache = /* @__PURE__ */ new Map();
+function hashTokenKey(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+function getCachedUserForToken(token) {
+  const key = hashTokenKey(token);
+  const entry = tokenUserCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    tokenUserCache.delete(key);
+    return null;
+  }
+  return entry.user;
+}
+function setCachedUserForToken(token, user) {
+  if (tokenUserCache.size >= TOKEN_CACHE_MAX) {
+    const oldestKey = tokenUserCache.keys().next().value;
+    if (oldestKey) tokenUserCache.delete(oldestKey);
+  }
+  tokenUserCache.set(hashTokenKey(token), { expiresAt: Date.now() + TOKEN_CACHE_TTL_MS, user });
+}
+function invalidateCachedUsersById(userId) {
+  for (const [key, entry] of tokenUserCache.entries()) {
+    if (entry.user.id === userId) tokenUserCache.delete(key);
+  }
+}
 function recordTelemetry(event) {
   telemetryEvents.unshift(event);
   if (telemetryEvents.length > 250) telemetryEvents.length = 250;
@@ -248,11 +276,13 @@ async function resolveUserFromToken(authHeader) {
   const token = authHeader.slice(7).trim();
   if (!token || revokedTokens.has(token)) return null;
   if (isSupabaseConfigured()) {
+    const cached = getCachedUserForToken(token);
+    if (cached) return cached;
     const admin = getSupabaseAdmin();
     const { data, error } = await admin.auth.getUser(token);
     if (error || !data.user) return null;
     const { data: profile } = await admin.from("profiles").select("display_name, role, preferred_language, created_at").eq("id", data.user.id).maybeSingle();
-    return {
+    const resolved = {
       id: data.user.id,
       email: data.user.email ?? "",
       displayName: profile?.display_name || (data.user.email ?? "").split("@")[0],
@@ -260,6 +290,8 @@ async function resolveUserFromToken(authHeader) {
       preferredLanguage: profile?.preferred_language || "en",
       createdAt: profile?.created_at || data.user.created_at
     };
+    setCachedUserForToken(token, resolved);
+    return resolved;
   }
   const verified = verifyToken(token);
   if (!verified) return null;
@@ -288,7 +320,10 @@ function isAdminTokenValid(authHeader) {
 function revokeBearerToken(authHeader) {
   if (!authHeader || !authHeader.startsWith("Bearer ")) return;
   const token = authHeader.slice(7).trim();
-  if (token) revokedTokens.add(token);
+  if (token) {
+    revokedTokens.add(token);
+    tokenUserCache.delete(hashTokenKey(token));
+  }
 }
 async function addSearchHistory(userId, item) {
   if (isSupabaseConfigured()) {
@@ -318,11 +353,11 @@ async function getUserDashboardData(userId) {
   if (isSupabaseConfigured()) {
     const admin = getSupabaseAdmin();
     const [history, saved, bookmarks, conversations, prefs] = await Promise.all([
-      admin.from("search_history").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
-      admin.from("saved_searches").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
-      admin.from("bookmarks").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
-      admin.from("ai_conversations").select("*, ai_messages(*)").eq("user_id", userId).order("updated_at", { ascending: false }).limit(25),
-      admin.from("user_preferences").select("*").eq("user_id", userId).maybeSingle()
+      admin.from("search_history").select("id, user_id, query, category, language, provider, created_at").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
+      admin.from("saved_searches").select("id, user_id, label, query, category, created_at").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
+      admin.from("bookmarks").select("id, user_id, title, url, snippet, category, source_name, created_at").eq("user_id", userId).order("created_at", { ascending: false }).limit(50),
+      admin.from("ai_conversations").select("id, user_id, title, mode, language, created_at, updated_at, ai_messages(id, role, content, citations, model_name, created_at)").eq("user_id", userId).order("updated_at", { ascending: false }).limit(25),
+      admin.from("user_preferences").select("theme, language, safe_search, results_per_page, default_ai_mode").eq("user_id", userId).maybeSingle()
     ]);
     return {
       history: (history.data ?? []).map((r) => ({
@@ -352,23 +387,28 @@ async function getUserDashboardData(userId) {
         sourceName: r.source_name ?? "",
         createdAt: r.created_at
       })),
-      conversations: (conversations.data ?? []).map((c) => ({
-        id: c.id,
-        userId: c.user_id,
-        title: c.title,
-        mode: c.mode,
-        language: c.language,
-        createdAt: c.created_at,
-        updatedAt: c.updated_at,
-        messages: (Array.isArray(c.ai_messages) ? c.ai_messages : []).map((m) => ({
-          id: String(m.id ?? ""),
-          role: m.role === "assistant" ? "assistant" : "user",
-          content: String(m.content ?? ""),
-          citations: Array.isArray(m.citations) ? m.citations : [],
-          modelName: m.model_name ? String(m.model_name) : void 0,
-          createdAt: String(m.created_at ?? "")
-        }))
-      })),
+      conversations: (conversations.data ?? []).map((c) => {
+        const rawMsgs = Array.isArray(c.ai_messages) ? [...c.ai_messages] : [];
+        rawMsgs.sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")));
+        const boundedMsgs = rawMsgs.length > 60 ? rawMsgs.slice(-60) : rawMsgs;
+        return {
+          id: c.id,
+          userId: c.user_id,
+          title: c.title,
+          mode: c.mode,
+          language: c.language,
+          createdAt: c.created_at,
+          updatedAt: c.updated_at,
+          messages: boundedMsgs.map((m) => ({
+            id: String(m.id ?? ""),
+            role: m.role === "assistant" ? "assistant" : "user",
+            content: String(m.content ?? ""),
+            citations: Array.isArray(m.citations) ? m.citations : [],
+            modelName: m.model_name ? String(m.model_name) : void 0,
+            createdAt: String(m.created_at ?? "")
+          }))
+        };
+      }),
       preferences: {
         theme: prefs.data?.theme === "light" ? "light" : "dark",
         language: prefs.data?.language ?? "en",
@@ -395,7 +435,7 @@ async function getUserDashboardData(userId) {
 async function addSavedSearch(userId, item) {
   if (isSupabaseConfigured()) {
     const admin = getSupabaseAdmin();
-    const { data, error } = await admin.from("saved_searches").insert({ user_id: userId, label: item.label, query: item.query, category: item.category }).select("*").single();
+    const { data, error } = await admin.from("saved_searches").insert({ user_id: userId, label: item.label, query: item.query, category: item.category }).select("id, user_id, label, query, category, created_at").single();
     if (error) throw new Error(error.message);
     return { id: data.id, userId: data.user_id, label: data.label, query: data.query, category: data.category, createdAt: data.created_at };
   }
@@ -433,7 +473,7 @@ async function addBookmark(userId, item) {
         source_name: item.sourceName ?? ""
       },
       { onConflict: "user_id,url" }
-    ).select("*").single();
+    ).select("id, user_id, title, url, snippet, category, source_name, created_at").single();
     if (error) throw new Error(error.message);
     return {
       id: data.id,
@@ -550,6 +590,7 @@ async function updateUserPreferences(userId, prefs, displayName) {
     });
     if (displayName) {
       await admin.from("profiles").update({ display_name: displayName.slice(0, 120) }).eq("id", userId);
+      invalidateCachedUsersById(userId);
     }
     return;
   }
@@ -575,7 +616,7 @@ async function addFeedback(item) {
       category: item.category,
       rating: item.rating,
       comment: (item.comment ?? "").slice(0, 1e3)
-    }).select("*").single();
+    }).select("id, user_id, query, category, rating, comment, status, created_at").single();
     if (error) throw new Error(error.message);
     return data;
   }
@@ -603,7 +644,7 @@ async function getAdminOverview() {
     const [profilesRes, usersRes, feedbackRes] = await Promise.all([
       admin.from("profiles").select("id", { count: "exact", head: true }),
       admin.from("profiles").select("id, email, display_name, role, preferred_language, created_at").order("created_at", { ascending: false }).limit(50),
-      admin.from("search_feedback").select("*").order("created_at", { ascending: false }).limit(50)
+      admin.from("search_feedback").select("id, user_id, query, category, rating, comment, status, created_at").order("created_at", { ascending: false }).limit(50)
     ]);
     if (profilesRes.error || feedbackRes.error) {
       supabaseSchemaReady = false;
@@ -1046,24 +1087,41 @@ async function getPublicChatConfig() {
     missingMigration: caps.missingMigration
   };
 }
+var STATS_CACHE_TTL_MS = 1e4;
+var liveStatsCache = null;
+var liveStatsInFlight = null;
 async function getLiveStats() {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
-    try {
-      const admin = getSupabaseAdmin();
-      const activeCutoff = new Date(Date.now() - HEARTBEAT_ACTIVE_MS).toISOString();
-      const [onlineRes, waitingRes, roomsRes] = await Promise.all([
-        admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).gt("last_heartbeat", activeCutoff).neq("status", "ended"),
-        admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).eq("status", "waiting").gt("last_heartbeat", activeCutoff),
-        admin.from("anon_chat_rooms").select("id", { count: "exact", head: true }).eq("status", "active")
-      ]);
-      return {
-        onlineCount: onlineRes.count ?? 0,
-        waitingCount: waitingRes.count ?? 0,
-        activeRooms: roomsRes.count ?? 0
-      };
-    } catch {
+    if (liveStatsCache && liveStatsCache.expiresAt > Date.now()) {
+      return liveStatsCache.data;
     }
+    if (liveStatsInFlight) {
+      return liveStatsInFlight;
+    }
+    liveStatsInFlight = (async () => {
+      try {
+        const admin = getSupabaseAdmin();
+        const activeCutoff = new Date(Date.now() - HEARTBEAT_ACTIVE_MS).toISOString();
+        const [onlineRes, waitingRes, roomsRes] = await Promise.all([
+          admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).gt("last_heartbeat", activeCutoff).neq("status", "ended"),
+          admin.from("anon_chat_sessions").select("id", { count: "exact", head: true }).eq("status", "waiting").gt("last_heartbeat", activeCutoff),
+          admin.from("anon_chat_rooms").select("id", { count: "exact", head: true }).eq("status", "active")
+        ]);
+        const result = {
+          onlineCount: onlineRes.count ?? 0,
+          waitingCount: waitingRes.count ?? 0,
+          activeRooms: roomsRes.count ?? 0
+        };
+        liveStatsCache = { expiresAt: Date.now() + STATS_CACHE_TTL_MS, data: result };
+        return result;
+      } catch {
+        return liveStatsCache?.data ?? { onlineCount: 0, waitingCount: 0, activeRooms: 0 };
+      } finally {
+        liveStatsInFlight = null;
+      }
+    })();
+    return liveStatsInFlight;
   }
   sweepLocalState();
   const now = Date.now();
@@ -1104,12 +1162,14 @@ async function initOrResumeSession(params) {
     void maybeCleanupExpiredSupabase();
     const admin = getSupabaseAdmin();
     if (verifiedSid) {
-      const { data: existing } = await admin.from("anon_chat_sessions").select("*").eq("id", verifiedSid).maybeSingle();
+      const { data: existing } = await admin.from("anon_chat_sessions").select("id, alias, country_code, country_label, preferred_language, status, current_room_id, inbox_channel").eq("id", verifiedSid).maybeSingle();
       if (existing && existing.status !== "ended") {
         const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
         const expiresIso2 = new Date(Date.now() + SESSION_TTL_MS).toISOString();
-        await admin.from("anon_chat_sessions").update({ last_heartbeat: nowIso2, expires_at: expiresIso2 }).eq("id", verifiedSid);
-        const synced = await syncSessionState(verifiedSid);
+        const [, synced] = await Promise.all([
+          admin.from("anon_chat_sessions").update({ last_heartbeat: nowIso2, expires_at: expiresIso2 }).eq("id", verifiedSid),
+          syncSessionState(verifiedSid, existing)
+        ]);
         const inboxTopic = buildInboxTopic(existing.id, existing.inbox_channel);
         return {
           sessionToken: signSessionToken(existing.id),
@@ -1229,11 +1289,11 @@ async function initOrResumeSession(params) {
     stats
   };
 }
-async function syncSessionState(sessionId) {
+async function syncSessionState(sessionId, preloadedSession) {
   const caps = await checkSupabaseChatCapabilities(false);
   if (caps.supabaseSchemaReady && isSupabaseConfigured()) {
     const admin = getSupabaseAdmin();
-    const { data: session2 } = await admin.from("anon_chat_sessions").select("*").eq("id", sessionId).maybeSingle();
+    const session2 = preloadedSession ? preloadedSession : (await admin.from("anon_chat_sessions").select("id, status, current_room_id").eq("id", sessionId).maybeSingle()).data;
     if (!session2) {
       return {
         status: "ended",
@@ -1244,12 +1304,16 @@ async function syncSessionState(sessionId) {
         stats: await getLiveStats()
       };
     }
-    await admin.from("anon_chat_sessions").update({
+    const heartbeatPromise = preloadedSession ? Promise.resolve() : admin.from("anon_chat_sessions").update({
       last_heartbeat: (/* @__PURE__ */ new Date()).toISOString(),
       expires_at: new Date(Date.now() + SESSION_TTL_MS).toISOString()
     }).eq("id", sessionId);
     if (session2.status === "matched" && session2.current_room_id) {
-      const { data: room } = await admin.from("anon_chat_rooms").select("*").eq("id", session2.current_room_id).eq("status", "active").maybeSingle();
+      const [, roomRes] = await Promise.all([
+        heartbeatPromise,
+        admin.from("anon_chat_rooms").select("id, session_a, session_b, channel_secret, status").eq("id", session2.current_room_id).eq("status", "active").maybeSingle()
+      ]);
+      const room = roomRes.data;
       if (room) {
         const partnerId = room.session_a === sessionId ? room.session_b : room.session_a;
         const [partnerRes, msgsRes] = await Promise.all([
@@ -1288,6 +1352,7 @@ async function syncSessionState(sessionId) {
         stats: await getLiveStats()
       };
     }
+    await heartbeatPromise;
     return {
       status: session2.status,
       roomId: null,
@@ -1533,10 +1598,10 @@ async function sendChatMessage(params) {
     if (insertErr) {
       throw new Error("Failed to deliver message.");
     }
-    await admin.from("anon_chat_sessions").update({ last_heartbeat: createdAt }).eq("id", params.sessionId);
     const channelSecret = buildRoomSecretFallback(room2.id, room2.channel_secret);
     const topic = buildRoomTopic(room2.id, channelSecret);
     const senderTag = crypto2.createHmac("sha256", channelSecret).update(params.sessionId).digest("hex").slice(0, 16);
+    void admin.from("anon_chat_sessions").update({ last_heartbeat: createdAt }).eq("id", params.sessionId);
     void broadcastRealtimeEvent(topic, "message:new", {
       roomId: room2.id,
       id: msgId,
@@ -1964,54 +2029,814 @@ function createAnonChatRouter() {
   return router;
 }
 
+// server/lib/aiDiagnostics.ts
+var MAX_DIAGNOSTIC_ENTRIES = 40;
+var recentDiagnostics = [];
+function sanitizeNote(input) {
+  if (!input) return void 0;
+  const cleaned = input.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*[^\s,;'"&]+/gi, "$1=[REDACTED]").replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_KEY]").replace(/sk-[0-9A-Za-z_-]{16,}/g, "[REDACTED_KEY]").replace(/gsk_[0-9A-Za-z_-]{16,}/g, "[REDACTED_KEY]").replace(/\s+/g, " ").trim();
+  return cleaned ? cleaned.slice(0, 180) : void 0;
+}
+function logAiDiagnostic(entry) {
+  const safe = {
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    provider: entry.provider,
+    model: entry.model || "unknown",
+    requestSource: entry.requestSource,
+    httpStatus: entry.httpStatus,
+    classification: entry.classification,
+    durationMs: Math.max(0, Math.round(entry.durationMs)),
+    ok: entry.ok,
+    fallbackUsed: entry.fallbackUsed,
+    note: sanitizeNote(entry.note)
+  };
+  recentDiagnostics.unshift(safe);
+  if (recentDiagnostics.length > MAX_DIAGNOSTIC_ENTRIES) {
+    recentDiagnostics.length = MAX_DIAGNOSTIC_ENTRIES;
+  }
+  const line = JSON.stringify({ event: "ai_provider_call", ...safe });
+  if (safe.ok) {
+    console.info(line);
+  } else {
+    console.warn(line);
+  }
+}
+function getRecentAiDiagnostics() {
+  return recentDiagnostics.slice(0, MAX_DIAGNOSTIC_ENTRIES);
+}
+var CooldownSkipError = class extends Error {
+  constructor(providerLabel, retryAfterMs) {
+    const secs = Math.max(1, Math.ceil(retryAfterMs / 1e3));
+    super(`${providerLabel} is temporarily paused by local circuit breaker (${secs}s remaining).`);
+    this.isCooldownSkip = true;
+    this.httpStatus = 0;
+    this.classification = "cooldown_skipped";
+    this.name = "CooldownSkipError";
+    this.retryAfterMs = retryAfterMs;
+  }
+};
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return void 0;
+  const numeric = Number(headerVal.trim());
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return Math.min(numeric * 1e3, 10 * 6e4);
+  }
+  const dateMs = Date.parse(headerVal);
+  if (Number.isFinite(dateMs) && dateMs > Date.now()) {
+    return Math.min(dateMs - Date.now(), 10 * 6e4);
+  }
+  return void 0;
+}
+function extractExplicitHttpStatus(err, rawMessage) {
+  const e = err;
+  const numericCandidates = [
+    e?.status,
+    e?.statusCode,
+    e?.response?.status,
+    e?.error?.code,
+    typeof e?.code === "number" ? e.code : void 0
+  ];
+  for (const val of numericCandidates) {
+    if (typeof val === "number" && val >= 400 && val <= 599) {
+      return val;
+    }
+  }
+  const anchored = rawMessage.match(/(?:\bHTTP\s*|\bstatus\s*[:=]?\s*|\"code\"\s*:\s*)(400|401|402|403|404|429|500|502|503|504)\b/i);
+  if (anchored) return Number(anchored[1]);
+  return 0;
+}
+function classifyAiError(err) {
+  if (err instanceof CooldownSkipError || typeof err === "object" && err !== null && "isCooldownSkip" in err && err.isCooldownSkip === true) {
+    const retryAfterMs = err.retryAfterMs ?? 0;
+    const secs = Math.max(1, Math.ceil(retryAfterMs / 1e3));
+    return {
+      httpStatus: 0,
+      classification: "cooldown_skipped",
+      retryAfterMs,
+      retryableSameProvider: false,
+      failover: true,
+      isCooldownSkip: true,
+      summary: `Skipped locally during cooldown (${secs}s remaining; provider was not called).`
+    };
+  }
+  const e = err;
+  const raw = e instanceof Error ? e.message : String(e?.message ?? err ?? "Unknown provider error");
+  const lower = raw.toLowerCase();
+  const status = extractExplicitHttpStatus(err, raw);
+  const codeStr = typeof e?.code === "string" ? e.code.toLowerCase() : "";
+  if (lower.includes("is not configured")) {
+    return {
+      httpStatus: 503,
+      classification: "unconfigured",
+      retryableSameProvider: false,
+      failover: true,
+      isCooldownSkip: false,
+      summary: "API key is not configured."
+    };
+  }
+  if (e?.name === "AbortError" || lower.includes("timeout after") || lower.includes("timed out") || lower.includes("request aborted") || status === 504) {
+    return {
+      httpStatus: status === 504 ? 504 : 504,
+      classification: "timeout",
+      retryableSameProvider: false,
+      failover: true,
+      isCooldownSkip: false,
+      summary: "Request timed out before provider responded."
+    };
+  }
+  if (codeStr === "enotfound" || codeStr === "econnreset" || codeStr === "econnrefused" || codeStr === "eai_again" || codeStr === "etimedout" || lower.includes("fetch failed") || lower.includes("network error") || lower.includes("socket hang up") || lower.includes("enotfound") || lower.includes("econnreset")) {
+    return {
+      httpStatus: 0,
+      classification: "network_error",
+      retryableSameProvider: false,
+      failover: true,
+      isCooldownSkip: false,
+      summary: "Network error while reaching provider."
+    };
+  }
+  if (status === 401 || status === 403 || lower.includes("api key not valid") || lower.includes("invalid api key") || lower.includes("unauthorized") || lower.includes("permission_denied") || lower.includes("authentication failed")) {
+    return {
+      httpStatus: status || 401,
+      classification: "auth_error",
+      retryableSameProvider: false,
+      failover: true,
+      isCooldownSkip: false,
+      summary: `Authentication failed (HTTP ${status || 401}). Check provider API key.`
+    };
+  }
+  if (status === 404 || lower.includes("model not found") || lower.includes("does not exist") || lower.includes("decommissioned") || lower.includes("not supported for") || lower.includes("model_not_found")) {
+    return {
+      httpStatus: status || 404,
+      classification: "model_unavailable",
+      retryableSameProvider: false,
+      failover: true,
+      isCooldownSkip: false,
+      summary: `Requested model is unavailable (HTTP ${status || 404}).`
+    };
+  }
+  const hasExplicitQuotaEvidence = status === 402 || lower.includes("insufficient credits") || lower.includes("insufficient_quota") || lower.includes("exceeded your current quota") || lower.includes("billing") || lower.includes("payment required") || lower.includes("daily quota") || lower.includes("free-models-per-day") || lower.includes("resource_exhausted") && (lower.includes("quota") || lower.includes("billing") || lower.includes("limit: 0"));
+  if (hasExplicitQuotaEvidence) {
+    return {
+      httpStatus: status === 402 ? 402 : status || 429,
+      classification: "insufficient_quota",
+      retryAfterMs: e?.retryAfterMs,
+      retryableSameProvider: false,
+      failover: true,
+      isCooldownSkip: false,
+      summary: `Insufficient quota or credits (HTTP ${status === 402 ? 402 : status || 429}).`
+    };
+  }
+  if (status === 429 || lower.includes("rate limit") || lower.includes("rate_limit") || lower.includes("too many requests") || lower.includes("resource_exhausted")) {
+    return {
+      httpStatus: 429,
+      classification: "rate_limit",
+      retryAfterMs: e?.retryAfterMs,
+      retryableSameProvider: false,
+      failover: true,
+      isCooldownSkip: false,
+      summary: "Temporary rate limit reached (HTTP 429)."
+    };
+  }
+  if (status === 400 || lower.includes("invalid_argument")) {
+    return {
+      httpStatus: 400,
+      classification: "bad_request",
+      retryableSameProvider: false,
+      failover: true,
+      isCooldownSkip: false,
+      summary: "Provider rejected request parameters (HTTP 400)."
+    };
+  }
+  if (status >= 500 || lower.includes("overloaded") || lower.includes("service unavailable")) {
+    return {
+      httpStatus: status || 503,
+      classification: "server_error",
+      retryableSameProvider: true,
+      failover: true,
+      isCooldownSkip: false,
+      summary: `Temporary provider server error (HTTP ${status || 503}).`
+    };
+  }
+  return {
+    httpStatus: status || 502,
+    classification: "unknown",
+    retryableSameProvider: false,
+    failover: true,
+    isCooldownSkip: false,
+    summary: status ? `Provider request failed (HTTP ${status}).` : "Provider request failed."
+  };
+}
+
 // server/lib/gemini.ts
 import { GoogleGenAI } from "@google/genai";
+
+// server/lib/language.ts
+var SUPPORTED_LANGUAGES = ["en", "bn", "ar", "hi", "ur"];
+var LANG_NAMES = {
+  en: "English",
+  bn: "Bengali (\u09AC\u09BE\u0982\u09B2\u09BE)",
+  ar: "Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629)",
+  hi: "Hindi (\u0939\u093F\u0928\u094D\u0926\u0940)",
+  ur: "Urdu (\u0627\u0631\u062F\u0648)"
+};
+var BENGALI_CHAR_RE = /[\u0980-\u09FF]/g;
+var DEVANAGARI_CHAR_RE = /[\u0900-\u097F]/g;
+var ARABIC_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/g;
+var URDU_SPECIFIC_RE = /[\u0679\u0688\u0691\u06BA\u06D2\u06C1\u06C2\u067E\u0686\u0698\u06AF\u06A9]/g;
+var LATIN_CHAR_RE = /[A-Za-z]/g;
+function normalizeQueryUnicode(text) {
+  return text.normalize("NFC").replace(/\s+/g, " ").trim();
+}
+function sanitizeSupportedLanguage(raw) {
+  if (raw && SUPPORTED_LANGUAGES.includes(raw)) {
+    return raw;
+  }
+  return "en";
+}
+function hasBengaliScript(text) {
+  return /[\u0980-\u09FF]/.test(text);
+}
+function detectExplicitTargetLanguage(text) {
+  const lower = text.toLowerCase();
+  if (/ইংরেজিতে\s*(অনুবাদ|লিখুন|লেখো|লেখ|বলুন|বলো|দাও|করুন|করো)|english[- ]?এ\s*অনুবাদ|translate\s+(?:this\s+|it\s+)?(?:to|into)\s+english|in\s+english\s+please/i.test(
+    text
+  )) {
+    return "en";
+  }
+  if (/বাংলায়\s*(অনুবাদ|লিখুন|লেখো|লেখ|বলুন|বলো|দাও|করুন|করো)|translate\s+(?:this\s+|it\s+)?(?:to|into)\s+(?:bengali|bangla)/i.test(
+    text
+  )) {
+    return "bn";
+  }
+  if (/আরবিতে\s*(অনুবাদ|লিখুন|লেখো|দাও|করুন|করো)|translate\s+(?:this\s+|it\s+)?(?:to|into)\s+arabic/i.test(
+    text
+  )) {
+    return "ar";
+  }
+  if (/হিন্দিতে\s*(অনুবাদ|লিখুন|লেখো|দাও|করুন|করো)|translate\s+(?:this\s+|it\s+)?(?:to|into)\s+hindi/i.test(
+    text
+  )) {
+    return "hi";
+  }
+  if (/উর্দুতে\s*(অনুবাদ|লিখুন|লেখো|দাও|করুন|করো)|translate\s+(?:this\s+|it\s+)?(?:to|into)\s+urdu/i.test(
+    text
+  )) {
+    return "ur";
+  }
+  if (/\btransliterate\b|রোমান\s*হরফে|ইংরেজি\s*উচ্চারণে/i.test(lower)) {
+    return void 0;
+  }
+  return void 0;
+}
+function detectTextLanguage(rawText, fallbackLang = "en") {
+  const text = normalizeQueryUnicode(rawText || "");
+  const bengaliCharCount = (text.match(BENGALI_CHAR_RE) ?? []).length;
+  const devanagariCharCount = (text.match(DEVANAGARI_CHAR_RE) ?? []).length;
+  const arabicCharCount = (text.match(ARABIC_CHAR_RE) ?? []).length;
+  const urduSpecificCount = (text.match(URDU_SPECIFIC_RE) ?? []).length;
+  const latinCharCount = (text.match(LATIN_CHAR_RE) ?? []).length;
+  const totalAlpha = bengaliCharCount + devanagariCharCount + arabicCharCount + latinCharCount;
+  const explicitTargetLanguage = detectExplicitTargetLanguage(text);
+  const base = {
+    bengaliCharCount,
+    latinCharCount,
+    hasBengaliScript: bengaliCharCount > 0,
+    hasLatinScript: latinCharCount > 0,
+    explicitTargetLanguage
+  };
+  if (totalAlpha === 0) {
+    return {
+      ...base,
+      language: fallbackLang,
+      confidence: "low",
+      isMixedScript: false,
+      detectedFrom: "ui_fallback"
+    };
+  }
+  const bnRatio = bengaliCharCount / totalAlpha;
+  const hiRatio = devanagariCharCount / totalAlpha;
+  const arRatio = arabicCharCount / totalAlpha;
+  if (bengaliCharCount >= 4 || bengaliCharCount >= 2 && bnRatio >= 0.15) {
+    const isMixedScript = latinCharCount >= 2;
+    return {
+      ...base,
+      language: "bn",
+      confidence: bnRatio >= 0.45 ? "high" : "medium",
+      isMixedScript,
+      detectedFrom: "script"
+    };
+  }
+  if (devanagariCharCount >= 3 || devanagariCharCount >= 2 && hiRatio >= 0.2) {
+    return {
+      ...base,
+      language: "hi",
+      confidence: hiRatio >= 0.45 ? "high" : "medium",
+      isMixedScript: latinCharCount >= 2,
+      detectedFrom: "script"
+    };
+  }
+  if (arabicCharCount >= 3 || arabicCharCount >= 2 && arRatio >= 0.2) {
+    const isUrdu = urduSpecificCount >= 1 || fallbackLang === "ur";
+    return {
+      ...base,
+      language: isUrdu ? "ur" : "ar",
+      confidence: arRatio >= 0.45 ? "high" : "medium",
+      isMixedScript: latinCharCount >= 2,
+      detectedFrom: "script"
+    };
+  }
+  if (latinCharCount >= 3) {
+    return {
+      ...base,
+      language: "en",
+      confidence: latinCharCount >= 8 ? "high" : "medium",
+      isMixedScript: false,
+      detectedFrom: "script"
+    };
+  }
+  return {
+    ...base,
+    language: fallbackLang,
+    confidence: "low",
+    isMixedScript: bengaliCharCount > 0 && latinCharCount > 0,
+    detectedFrom: "ui_fallback"
+  };
+}
+function resolveResponseLanguage(params) {
+  const uiLang = sanitizeSupportedLanguage(params.uiLanguage);
+  const query = normalizeQueryUnicode(params.query ?? "");
+  if (query.length > 0) {
+    const qDet = detectTextLanguage(query, uiLang);
+    if (qDet.detectedFrom === "script" && qDet.language !== "en") {
+      return qDet;
+    }
+    if (params.documentText && params.documentText.trim().length > 0) {
+      const sample = params.documentText.slice(0, 2500);
+      const docDet = detectTextLanguage(sample, uiLang);
+      if (docDet.detectedFrom === "script" && docDet.language !== "en") {
+        return {
+          ...docDet,
+          explicitTargetLanguage: qDet.explicitTargetLanguage,
+          detectedFrom: "document"
+        };
+      }
+    }
+    if (qDet.detectedFrom === "script" && qDet.language === "en") {
+      if (query.split(/\s+/).length <= 3 && params.history?.length) {
+        const lastUser = [...params.history].reverse().find((m) => m.role === "user");
+        if (lastUser) {
+          const histDet = detectTextLanguage(lastUser.content, uiLang);
+          if (histDet.detectedFrom === "script" && histDet.language !== "en") {
+            return {
+              ...histDet,
+              explicitTargetLanguage: qDet.explicitTargetLanguage,
+              detectedFrom: "history"
+            };
+          }
+        }
+      }
+      return qDet;
+    }
+  }
+  if (params.documentText && params.documentText.trim().length > 0) {
+    const sample = params.documentText.slice(0, 2500);
+    const docDet = detectTextLanguage(sample, uiLang);
+    if (docDet.detectedFrom === "script") {
+      return {
+        ...docDet,
+        detectedFrom: "document"
+      };
+    }
+  }
+  if (params.history?.length) {
+    const lastUser = [...params.history].reverse().find((m) => m.role === "user");
+    if (lastUser) {
+      const histDet = detectTextLanguage(lastUser.content, uiLang);
+      if (histDet.detectedFrom === "script") {
+        return {
+          ...histDet,
+          detectedFrom: "history"
+        };
+      }
+    }
+  }
+  return {
+    language: uiLang,
+    confidence: "low",
+    isMixedScript: false,
+    hasBengaliScript: uiLang === "bn",
+    hasLatinScript: uiLang === "en",
+    bengaliCharCount: 0,
+    latinCharCount: 0,
+    detectedFrom: "ui_fallback"
+  };
+}
+function buildLanguagePolicyInstruction(detection) {
+  const effectiveLang = detection.explicitTargetLanguage ?? detection.language;
+  const langName = LANG_NAMES[effectiveLang];
+  if (effectiveLang === "bn") {
+    return [
+      "LANGUAGE POLICY (MANDATORY):",
+      "- The user's query language is Bengali (\u09AC\u09BE\u0982\u09B2\u09BE, code: bn).",
+      "- Respond in natural, fluent, grammatically correct Bangladeshi Bengali (\u09AA\u09CD\u09B0\u09AE\u09BF\u09A4 \u09AC\u09BE\u0982\u09B2\u09BE\u09A6\u09C7\u09B6\u09C7\u09B0 \u09AC\u09BE\u0982\u09B2\u09BE) using Bengali Unicode script.",
+      "- NEVER transliterate Bengali words into English/Latin letters (e.g., never output Banglish like 'Bangladesher itihas') unless the user explicitly requests transliteration.",
+      "- NEVER switch to English just because retrieved web snippets or sources are in English \u2014 synthesize and explain them clearly in natural Bengali.",
+      "- Preserve the user's original Bengali query intent, spelling variations (such as \u0995\u09BF/\u0995\u09C0, \u09AD\u09BE\u09B2/\u09AD\u09BE\u09B2\u09CB, \u098F\u0996\u09A8\u0993/\u098F\u0996\u09A8\u09CB), and colloquial Bangladeshi expressions.",
+      "- Understand mixed Bengali-English queries accurately; avoid unnecessary English words, keeping technical terms in English (e.g., AI, API, PDF, CPU) only when natural or helpful.",
+      "- Preserve this Bengali language context across all follow-up turns and fallback AI providers.",
+      detection.isMixedScript ? "- The user wrote a mixed Bengali-English query: understand both parts seamlessly and write the main answer in natural Bengali." : ""
+    ].filter(Boolean).join("\n");
+  }
+  if (detection.explicitTargetLanguage && detection.explicitTargetLanguage !== detection.language) {
+    return [
+      "LANGUAGE POLICY (MANDATORY):",
+      `- The user asked in ${LANG_NAMES[detection.language]} and explicitly requested output in ${langName}.`,
+      `- Provide the requested content accurately in ${langName} using native script, without garbled transliteration.`
+    ].join("\n");
+  }
+  if (effectiveLang === "ar") {
+    return [
+      "LANGUAGE POLICY (MANDATORY):",
+      "- The user's query language is Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629, code: ar).",
+      "- Respond naturally in clear Modern Standard Arabic using Arabic Unicode script. Never transliterate into Latin letters or switch to English unnecessarily."
+    ].join("\n");
+  }
+  if (effectiveLang === "hi") {
+    return [
+      "LANGUAGE POLICY (MANDATORY):",
+      "- The user's query language is Hindi (\u0939\u093F\u0928\u094D\u0926\u0940, code: hi).",
+      "- Respond naturally in clear, grammatically correct Hindi using Devanagari script. Never transliterate into Latin letters or switch to English unnecessarily."
+    ].join("\n");
+  }
+  if (effectiveLang === "ur") {
+    return [
+      "LANGUAGE POLICY (MANDATORY):",
+      "- The user's query language is Urdu (\u0627\u0631\u062F\u0648, code: ur).",
+      "- Respond naturally in clear, fluent Urdu using Urdu Nastaliq/Arabic Unicode script. Never transliterate into Latin letters or switch to English unnecessarily."
+    ].join("\n");
+  }
+  return [
+    "LANGUAGE POLICY (MANDATORY):",
+    "- Respond in clear, natural English matching the user's query language.",
+    "- Never translate or alter the user's quoted non-English terms or proper nouns into garbled transliterations."
+  ].join("\n");
+}
+function buildLiveVoiceLanguagePolicy(language) {
+  if (language === "bn") {
+    return [
+      "Speak in natural, warm, fluent Bangladeshi Bengali (\u09AA\u09CD\u09B0\u09AE\u09BF\u09A4 \u09AC\u09BE\u0982\u09B2\u09BE\u09A6\u09C7\u09B6\u09C7\u09B0 \u09AC\u09BE\u0982\u09B2\u09BE).",
+      "Recognize spoken Bengali accurately and keep transcripts in original Bengali Unicode script \u2014 never transliterate Bengali into English letters.",
+      "If the user speaks in English, Arabic, Hindi, or Urdu, naturally switch to match the language the user actually spoke."
+    ].join(" ");
+  }
+  return [
+    `Default to natural spoken ${LANG_NAMES[language]}, and always match the language the user actually speaks.`,
+    "Preserve original native Unicode script in transcripts (especially for Bengali, Arabic, Hindi, and Urdu) without transliterating into English letters."
+  ].join(" ");
+}
+var BN_STOP_WORDS = /* @__PURE__ */ new Set([
+  "\u0995\u09C0",
+  "\u0995\u09BF",
+  "\u0995\u09C7",
+  "\u0995\u09BE\u0995\u09C7",
+  "\u0995\u09BE\u09B0",
+  "\u0995\u09CB\u09A5\u09BE\u09AF\u09BC",
+  "\u0995\u09CB\u09A5\u09BE\u09DF",
+  "\u0995\u0996\u09A8",
+  "\u0995\u09C7\u09A8",
+  "\u0995\u09C0\u09AD\u09BE\u09AC\u09C7",
+  "\u0995\u09BF\u09AD\u09BE\u09AC\u09C7",
+  "\u0995\u09C7\u09AE\u09A8",
+  "\u0995\u09A4",
+  "\u0995\u09CB\u09A8",
+  "\u0995\u09CB\u09A8\u099F\u09BF",
+  "\u098F\u09AC\u0982",
+  "\u0993",
+  "\u09AC\u09BE",
+  "\u0986\u09B0",
+  "\u0995\u09BF\u09A8\u09CD\u09A4\u09C1",
+  "\u09A4\u09AC\u09C7",
+  "\u09AF\u09A6\u09BF",
+  "\u098F\u0987",
+  "\u0993\u0987",
+  "\u09B8\u09C7\u0987",
+  "\u098F\u099F\u09BE",
+  "\u09B8\u09C7\u099F\u09BE",
+  "\u098F\u099F\u09BF",
+  "\u09B8\u09C7\u099F\u09BF",
+  "\u09A4\u09BE\u09B0",
+  "\u09A4\u09BE\u09A6\u09C7\u09B0",
+  "\u0986\u09AE\u09BE\u09B0",
+  "\u0986\u09AE\u09BE\u09A6\u09C7\u09B0",
+  "\u09A4\u09CB\u09AE\u09BE\u09B0",
+  "\u0986\u09AA\u09A8\u09BE\u09B0",
+  "\u099C\u09A8\u09CD\u09AF",
+  "\u09B8\u09AE\u09CD\u09AA\u09B0\u09CD\u0995\u09C7",
+  "\u09AC\u09BF\u09B7\u09AF\u09BC\u09C7",
+  "\u09AC\u09BF\u09B7\u09DF\u09C7",
+  "\u09AC\u09BF\u09B8\u09CD\u09A4\u09BE\u09B0\u09BF\u09A4",
+  "\u09AC\u09B2\u09CB",
+  "\u09AC\u09B2\u09C1\u09A8",
+  "\u09A6\u09BE\u0993",
+  "\u09A6\u09BF\u09A8",
+  "\u0996\u09C1\u0981\u099C\u09C7",
+  "\u09A6\u09C7\u0996\u09BE\u0993",
+  "\u09A6\u09C7\u0996\u09BE\u09A8",
+  "\u0995\u09B0\u09CB",
+  "\u0995\u09B0\u09C1\u09A8",
+  "\u0995\u09B0\u09C7",
+  "\u09B9\u09AF\u09BC",
+  "\u09B9\u09DF",
+  "\u09B9\u09AC\u09C7",
+  "\u09B9\u099A\u09CD\u099B\u09C7",
+  "\u0986\u099B\u09C7",
+  "\u099B\u09BF\u09B2",
+  "\u09AD\u09BE\u09B2\u09CB",
+  "\u09AD\u09BE\u09B2",
+  "\u0995\u09BF\u099B\u09C1",
+  "\u098F\u0995\u099F\u09BE",
+  "\u098F\u0995\u099F\u09BF",
+  "\u09B8\u09AC",
+  "\u0996\u09C1\u09AC",
+  "\u09B8\u09B9\u099C",
+  "\u09AD\u09BE\u09B7\u09BE\u09AF\u09BC",
+  "\u09AD\u09BE\u09B7\u09BE\u09DF",
+  "\u09AC\u09C1\u099D\u09BF\u09AF\u09BC\u09C7",
+  "\u09AC\u09C1\u099D\u09BF\u09DF\u09C7",
+  "\u09B2\u09BF\u0996\u09C7",
+  "\u099C\u09BE\u09A8\u09BE\u0993",
+  "\u099C\u09BE\u09A8\u09BE\u09A8",
+  "\u09AA\u09CD\u09B2\u09BF\u099C",
+  "\u09A6\u09AF\u09BC\u09BE",
+  "\u09A6\u09DF\u09BE"
+]);
+var BN_TO_EN_PHRASES = [
+  [/স্বাধীনতা\s*যুদ্ধ|মুক্তিযুদ্ধ/g, "Liberation War 1971"],
+  [/কৃত্রিম\s*বুদ্ধিমত্তা/g, "artificial intelligence"],
+  [/মেশিন\s*লার্নিং/g, "machine learning"],
+  [/জলবায়ু\s*পরিবর্তন|জলবায়ু\s*পরিবর্তন/g, "climate change"],
+  [/নবায়নযোগ্য\s*শক্তি|নবায়নযোগ্য\s*শক্তি/g, "renewable energy"],
+  [/বাংলাদেশের\s*বর্তমান\s*অর্থনীতি|বাংলাদেশের\s*অর্থনীতি/g, "Bangladesh economy"],
+  [/বাংলাদেশের\s*ইতিহাস/g, "history of Bangladesh"],
+  [/মহাকাশ\s*গবেষণা/g, "space exploration"],
+  [/তথ্য\s*প্রযুক্তি|তথ্যপ্রযুক্তি/g, "information technology"],
+  [/বাংলাদেশী|বাংলাদেশের|বাংলাদেশে|বাংলাদেশ/g, "Bangladesh"],
+  [/ঢাকায়|ঢাকায়|ঢাকার|ঢাকা/g, "Dhaka"],
+  [/চট্টগ্রাম|চট্টগ্রামে/g, "Chattogram"],
+  [/সিলেট|সিলেটে/g, "Sylhet"],
+  [/রাজশাহী|রাজশাহীতে/g, "Rajshahi"],
+  [/খুলনা|খুলনায়|খুলনায়/g, "Khulna"],
+  [/কলকাতা|কলকাতায়|কলকাতায়/g, "Kolkata"],
+  [/আবহাওয়া|আবহাওয়া/g, "weather"],
+  [/আজকে|আজ/g, "today"],
+  [/অর্থনীতি/g, "economy"],
+  [/ইতিহাস/g, "history"],
+  [/বর্তমান/g, "current"],
+  [/সংবাদ|খবর/g, "news"],
+  [/বিজ্ঞান/g, "science"],
+  [/প্রযুক্তি/g, "technology"],
+  [/শিক্ষা/g, "education"],
+  [/স্বাস্থ্য/g, "health"],
+  [/চিকিৎসা/g, "medicine"],
+  [/রাজনীতি/g, "politics"],
+  [/সংস্কৃতি/g, "culture"],
+  [/সাহিত্য/g, "literature"],
+  [/কবিতা/g, "poetry"],
+  [/উপন্যাস/g, "novel"],
+  [/বইপত্র|বইয়ের|বইয়ের|বই/g, "books"],
+  [/গবেষণা/g, "research"],
+  [/বিশ্ববিদ্যালয়|বিশ্ববিদ্যালয়/g, "university"],
+  [/প্রোগ্রামিং/g, "programming"],
+  [/কম্পিউটার/g, "computer"],
+  [/ইন্টারনেট/g, "internet"],
+  [/ইসলাম/g, "Islam"],
+  [/কুরআন|কোরআন/g, "Quran"],
+  [/ক্রিকেট/g, "cricket"],
+  [/ফুটবল/g, "football"],
+  [/খেলাধুলা|খেলা/g, "sports"],
+  [/ভ্রমণ/g, "travel"],
+  [/পর্যটন/g, "tourism"],
+  [/পরিবেশ/g, "environment"],
+  [/জনসংখ্যা/g, "population"],
+  [/কৃষি/g, "agriculture"],
+  [/ব্যাংক|ব্যাংকিং/g, "banking"],
+  [/ব্যবসা/g, "business"],
+  [/চাকরি/g, "jobs"],
+  [/আইন/g, "law"],
+  [/সংবিধান/g, "constitution"],
+  [/মানবাধিকার/g, "human rights"],
+  [/ভাষা\s*আন্দোলন/g, "Language Movement 1952"],
+  [/রবীন্দ্রনাথ/g, "Rabindranath Tagore"],
+  [/নজরুল/g, "Kazi Nazrul Islam"],
+  [/পদ্মা\s*সেতু/g, "Padma Bridge"],
+  [/সুন্দরবন/g, "Sundarbans"],
+  [/কক্সবাজার/g, "Cox's Bazar"],
+  [/কাজ\s*করে|কাজ/g, "how it works"]
+];
+function stripBnPunctuation(token) {
+  return token.replace(/[।,;:!?'"()\[\]{}«»“”‘’]/g, "").trim();
+}
+function extractBengaliKeywords(originalQuery) {
+  const normalized = normalizeQueryUnicode(originalQuery);
+  const tokens = normalized.split(/\s+/).map(stripBnPunctuation).filter((t) => t.length > 0 && !BN_STOP_WORDS.has(t));
+  if (tokens.length === 0) {
+    return normalized.replace(/[।!?]/g, "").trim();
+  }
+  return tokens.join(" ");
+}
+function buildSupplementaryEnglishQuery(originalQuery) {
+  const normalized = normalizeQueryUnicode(originalQuery);
+  const hits = [];
+  const seen = /* @__PURE__ */ new Set();
+  const latinTerms = normalized.match(/[A-Za-z][A-Za-z0-9.+#-]{1,}/g) ?? [];
+  for (const term of latinTerms) {
+    const lower = term.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      hits.push(term);
+    }
+  }
+  let working = normalized;
+  for (const [pattern, enPhrase] of BN_TO_EN_PHRASES) {
+    pattern.lastIndex = 0;
+    if (pattern.test(working)) {
+      const key = enPhrase.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        hits.push(enPhrase);
+      }
+      pattern.lastIndex = 0;
+      working = working.replace(pattern, " ");
+    }
+  }
+  if (hits.length === 0) {
+    return void 0;
+  }
+  const meaningful = hits.filter((h) => h !== "how it works" && h !== "current" && h !== "today");
+  if (meaningful.length === 0) {
+    return void 0;
+  }
+  return hits.slice(0, 5).join(" ").trim();
+}
+function buildMultilingualSearchPlan(rawQuery, fallbackLang = "en") {
+  const originalQuery = normalizeQueryUnicode(rawQuery);
+  const det = detectTextLanguage(originalQuery, fallbackLang);
+  if (det.language === "bn") {
+    const nativeKeywords = extractBengaliKeywords(originalQuery);
+    const supplementaryEnQuery = buildSupplementaryEnglishQuery(originalQuery);
+    return {
+      originalQuery,
+      detectedLanguage: "bn",
+      isMixedScript: det.isMixedScript,
+      nativeKeywords,
+      supplementaryEnQuery
+    };
+  }
+  return {
+    originalQuery,
+    detectedLanguage: det.language,
+    isMixedScript: det.isMixedScript,
+    nativeKeywords: originalQuery,
+    supplementaryEnQuery: void 0
+  };
+}
+
+// server/lib/gemini.ts
 var GEMINI_MODEL = "gemini-helium";
 var cachedClient = null;
-var quotaCooldownUntil = 0;
-var lastGeminiError = null;
+var cooldownUntil = 0;
+var lastGeminiClassification = null;
+var lastGeminiErrorMessage = null;
 function isGeminiConfigured() {
   const key = process.env.GEMINI_API_KEY;
   return Boolean(key && key.trim().length > 0 && key !== "MY_GEMINI_API_KEY");
 }
+function getGeminiCooldownRemainingMs() {
+  return Math.max(0, cooldownUntil - Date.now());
+}
 function isGeminiInQuotaCooldown() {
-  return Date.now() < quotaCooldownUntil;
+  return getGeminiCooldownRemainingMs() > 0;
+}
+function clearGeminiCooldownState() {
+  cooldownUntil = 0;
+  lastGeminiClassification = "ok";
+  lastGeminiErrorMessage = null;
 }
 function getGeminiHealthStatus() {
   if (!isGeminiConfigured()) {
-    return { configured: false, status: "unconfigured", message: "GEMINI_API_KEY is not configured." };
+    return {
+      configured: false,
+      status: "unconfigured",
+      retryAfterSec: 0,
+      message: "GEMINI_API_KEY is not configured."
+    };
   }
-  if (isGeminiInQuotaCooldown()) {
+  const remainingMs = getGeminiCooldownRemainingMs();
+  if (remainingMs > 0) {
+    const retryAfterSec = Math.max(1, Math.ceil(remainingMs / 1e3));
+    const status = lastGeminiClassification === "insufficient_quota" ? "quota_exhausted" : lastGeminiClassification === "rate_limit" ? "rate_limited" : lastGeminiClassification === "auth_error" ? "auth_error" : lastGeminiClassification === "model_unavailable" ? "model_unavailable" : "unavailable";
     return {
       configured: true,
-      status: "quota_limited",
-      message: "Gemini API quota is currently exhausted. Check billing or tier limits in Settings > Secrets."
+      status,
+      retryAfterSec,
+      message: lastGeminiErrorMessage || `Gemini is temporarily paused (${retryAfterSec}s remaining).`
     };
   }
-  return { configured: true, status: "online" };
+  if (lastGeminiClassification === "ok") {
+    return { configured: true, status: "online", retryAfterSec: 0 };
+  }
+  return { configured: true, status: "unknown", retryAfterSec: 0 };
 }
-function handleGeminiError(err) {
-  const raw = err instanceof Error ? err.message : String(err ?? "AI request failed.");
-  const lower = raw.toLowerCase();
-  if (raw.includes("429") || lower.includes("quota") || lower.includes("resource_exhausted") || lower.includes("rate limit")) {
-    quotaCooldownUntil = Date.now() + 5 * 6e4;
-    lastGeminiError = "quota_exhausted";
+function handleGeminiError(err, requestSource = "gemini_call", durationMs = 0) {
+  const classified = classifyAiError(err);
+  if (classified.isCooldownSkip) {
+    logAiDiagnostic({
+      provider: "gemini",
+      model: GEMINI_MODEL,
+      requestSource,
+      httpStatus: 0,
+      classification: "cooldown_skipped",
+      durationMs,
+      ok: false,
+      note: classified.summary
+    });
+    const secs = Math.max(1, Math.ceil(getGeminiCooldownRemainingMs() / 1e3));
+    return {
+      status: lastGeminiClassification === "insufficient_quota" || lastGeminiClassification === "rate_limit" ? 429 : 503,
+      message: lastGeminiErrorMessage || `Gemini is temporarily paused for ${secs}s to avoid unnecessary retries.`,
+      classification: "cooldown_skipped"
+    };
+  }
+  lastGeminiClassification = classified.classification;
+  lastGeminiErrorMessage = classified.summary;
+  if (classified.classification === "insufficient_quota") {
+    cooldownUntil = Date.now() + (classified.retryAfterMs ?? 2 * 6e4);
+  } else if (classified.classification === "rate_limit") {
+    cooldownUntil = Date.now() + (classified.retryAfterMs ?? 3e4);
+  } else if (classified.classification === "auth_error") {
+    cooldownUntil = Date.now() + 9e4;
+  } else if (classified.classification === "model_unavailable") {
+    cooldownUntil = Date.now() + 6e4;
+  } else if (classified.classification === "timeout") {
+    cooldownUntil = Date.now() + 15e3;
+  }
+  logAiDiagnostic({
+    provider: "gemini",
+    model: GEMINI_MODEL,
+    requestSource,
+    httpStatus: classified.httpStatus,
+    classification: classified.classification,
+    durationMs,
+    ok: false,
+    note: classified.summary
+  });
+  if (classified.classification === "insufficient_quota") {
+    return {
+      status: classified.httpStatus === 402 ? 402 : 429,
+      message: "Gemini reported insufficient quota or credits. Verify your Gemini API billing/tier or configure Groq/OpenRouter fallback.",
+      classification: classified.classification
+    };
+  }
+  if (classified.classification === "rate_limit") {
     return {
       status: 429,
-      message: "AI Search is temporarily paused because the configured Gemini API key has reached its quota limit. Please check your Gemini API plan/billing or update GEMINI_API_KEY in Settings > Secrets."
+      message: "Gemini temporarily hit a rate limit (HTTP 429). Please wait a moment and try again.",
+      classification: classified.classification
     };
   }
-  if (raw.includes("401") || raw.includes("403") || lower.includes("api key not valid") || lower.includes("permission")) {
-    lastGeminiError = "auth_error";
+  if (classified.classification === "auth_error") {
     return {
       status: 502,
-      message: "The configured GEMINI_API_KEY was rejected by the upstream service. Please verify it in Settings > Secrets."
+      message: "The configured GEMINI_API_KEY was rejected (HTTP 401/403). Please verify it in Settings > Secrets.",
+      classification: classified.classification
     };
   }
-  if (lower.includes("timeout") || lower.includes("aborted")) {
-    return { status: 504, message: "AI Search timed out while contacting the model. Please try again." };
+  if (classified.classification === "model_unavailable") {
+    return {
+      status: 503,
+      message: `The configured Gemini model (${GEMINI_MODEL}) is currently unavailable (HTTP 404).`,
+      classification: classified.classification
+    };
   }
-  return { status: 502, message: "AI Search is temporarily unavailable. Please try again shortly." };
+  if (classified.classification === "timeout") {
+    return {
+      status: 504,
+      message: "AI Search timed out while contacting Gemini. Please try again.",
+      classification: classified.classification
+    };
+  }
+  if (classified.classification === "network_error") {
+    return {
+      status: 503,
+      message: "Network error while contacting Gemini. Please try again shortly.",
+      classification: classified.classification
+    };
+  }
+  return {
+    status: classified.httpStatus >= 500 ? classified.httpStatus : 502,
+    message: "Gemini is temporarily unavailable. Please try again shortly.",
+    classification: classified.classification
+  };
 }
 function getGeminiClient() {
   if (!isGeminiConfigured()) {
@@ -2069,18 +2894,18 @@ function extractCitations(interaction) {
   }
   return citations;
 }
-var LANG_NAMES = {
+var LANG_NAMES2 = {
   en: "English",
   bn: "Bengali (\u09AC\u09BE\u0982\u09B2\u09BE)",
   ar: "Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629)",
   hi: "Hindi (\u0939\u093F\u0928\u094D\u0926\u0940)",
   ur: "Urdu (\u0627\u0631\u062F\u0648)"
 };
-function buildSystemInstruction(mode, language) {
-  const langName = LANG_NAMES[language] ?? "English";
+function buildSystemInstruction(mode, language, detection) {
+  const resolved = detection ?? resolveResponseLanguage({ uiLanguage: language });
+  const languagePolicy = buildLanguagePolicyInstruction(resolved);
   const base = [
     `You are Iqraful AI, the research and synthesis engine of Iqraful Global AI Search.`,
-    `Always respond in ${langName} unless the user explicitly asks for translation into another language.`,
     `Use live search grounding to verify facts. Never invent facts, statistics, quotes, URLs, or citations.`,
     `If reliable information is unavailable or uncertain, state that uncertainty transparently.`,
     `Format responses cleanly in Markdown with concise headings, bullet points, or tables where helpful.`
@@ -2096,23 +2921,31 @@ function buildSystemInstruction(mode, language) {
   };
   return `${base.join(" ")}
 
+${languagePolicy}
+
 Mode: ${modeInstructions[mode]}`;
 }
 async function runAiSearch(params) {
   if (isGeminiInQuotaCooldown()) {
-    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
   const mode = params.mode ?? "overview";
-  const language = params.language ?? "en";
-  const systemInstruction = buildSystemInstruction(mode, language);
+  const originalQuery = normalizeQueryUnicode(params.query);
+  const detection = resolveResponseLanguage({
+    query: originalQuery,
+    uiLanguage: params.language,
+    history: params.history
+  });
+  const language = detection.explicitTargetLanguage ?? detection.language;
+  const systemInstruction = buildSystemInstruction(mode, language, detection);
   const tools = [
     { type: "google_search" }
   ];
   if (params.targetUrl && isSafeHttpUrl(params.targetUrl)) {
     tools.push({ type: "url_context" });
   }
-  let promptText = params.query.trim();
+  let promptText = originalQuery;
   if (params.targetUrl && isSafeHttpUrl(params.targetUrl)) {
     promptText = `Source URL to examine: ${params.targetUrl}
 
@@ -2144,8 +2977,7 @@ User request: ${promptText}`;
   } finally {
     clearTimeout(timer);
   }
-  quotaCooldownUntil = 0;
-  lastGeminiError = null;
+  clearGeminiCooldownState();
   const answer = (interaction.output_text ?? "").trim();
   const citations = extractCitations(interaction);
   return {
@@ -2153,16 +2985,23 @@ User request: ${promptText}`;
     citations,
     model: GEMINI_MODEL,
     mode,
-    language
+    language,
+    originalQuery,
+    detectedLanguage: detection.language
   };
 }
 async function runVisionSearch(params) {
   if (isGeminiInQuotaCooldown()) {
-    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
-  const langName = LANG_NAMES[params.language ?? "en"] ?? "English";
-  const userPrompt = params.prompt?.trim() ? `${params.prompt.trim()}
+  const cleanPrompt = params.prompt ? normalizeQueryUnicode(params.prompt) : "";
+  const detection = resolveResponseLanguage({
+    query: cleanPrompt,
+    uiLanguage: params.language
+  });
+  const languagePolicy = buildLanguagePolicyInstruction(detection);
+  const userPrompt = cleanPrompt ? `${cleanPrompt}
 
 Also identify key objects, landmarks, text, or concepts in this image and search the web for verified information about them.` : "Identify what is shown in this image (objects, landmarks, text, species, or products), provide a clear explanation, list 3 suggested web search queries, and include verified web references where available.";
   const ac = new AbortController();
@@ -2183,7 +3022,9 @@ Also identify key objects, landmarks, text, or concepts in this image and search
             text: userPrompt
           }
         ],
-        system_instruction: `You are Iqraful Visual Search. Respond in ${langName}. Be truthful about what you can and cannot identify visually. Never invent brands, prices, or identities.`,
+        system_instruction: `You are Iqraful Visual Search. Be truthful about what you can and cannot identify visually. Never invent brands, prices, or identities.
+
+${languagePolicy}`,
         tools: [{ type: "google_search" }],
         generation_config: { thinking_level: "low" },
         store: false
@@ -2193,8 +3034,7 @@ Also identify key objects, landmarks, text, or concepts in this image and search
   } finally {
     clearTimeout(timer);
   }
-  quotaCooldownUntil = 0;
-  lastGeminiError = null;
+  clearGeminiCooldownState();
   return {
     answer: (interaction.output_text ?? "").trim(),
     citations: extractCitations(interaction),
@@ -2203,10 +3043,12 @@ Also identify key objects, landmarks, text, or concepts in this image and search
 }
 async function runGroundedWebSearch(query, language = "en") {
   if (isGeminiInQuotaCooldown()) {
-    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
-  const langName = LANG_NAMES[language] ?? "English";
+  const originalQuery = normalizeQueryUnicode(query);
+  const detection = resolveResponseLanguage({ query: originalQuery, uiLanguage: language });
+  const langName = LANG_NAMES2[detection.explicitTargetLanguage ?? detection.language] ?? "English";
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error("Timeout after 6000ms")), 6e3);
   let interaction;
@@ -2214,7 +3056,7 @@ async function runGroundedWebSearch(query, language = "en") {
     interaction = await ai.interactions.create(
       {
         model: GEMINI_MODEL,
-        input: `Search the web for: "${query}". Provide a concise 2-sentence factual overview in ${langName} based strictly on grounded web results.`,
+        input: `Search the web for: "${originalQuery}". Provide a concise 2-sentence factual overview in natural ${langName} (using native Unicode script, never transliterating Bengali into English) based strictly on grounded web results.`,
         tools: [{ type: "google_search" }],
         generation_config: { thinking_level: "minimal" },
         store: false
@@ -2224,8 +3066,7 @@ async function runGroundedWebSearch(query, language = "en") {
   } finally {
     clearTimeout(timer);
   }
-  quotaCooldownUntil = 0;
-  lastGeminiError = null;
+  clearGeminiCooldownState();
   return {
     overview: (interaction.output_text ?? "").trim(),
     citations: extractCitations(interaction)
@@ -2233,10 +3074,16 @@ async function runGroundedWebSearch(query, language = "en") {
 }
 async function runDocumentSummary(params) {
   if (isGeminiInQuotaCooldown()) {
-    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
-  const langName = LANG_NAMES[params.language ?? "en"] ?? "English";
+  const detection = resolveResponseLanguage({
+    query: params.title,
+    uiLanguage: params.language,
+    documentText: params.text
+  });
+  const effectiveLang = detection.explicitTargetLanguage ?? detection.language;
+  const languagePolicy = buildLanguagePolicyInstruction(detection);
   const style = params.style ?? "executive";
   const styleInstructions = {
     executive: "Write a crisp Executive Summary with sections: Overview (2\u20133 sentences), Core Arguments/Findings (bullet points), Practical Implications, and Limitations or Open Questions.",
@@ -2245,7 +3092,7 @@ async function runDocumentSummary(params) {
     bullets: "Produce a tight, rapid-read Bullet Brief: 1-line thesis, 5\u20136 concise bullets, and 3 terms/concepts worth knowing.",
     simple: "Explain this document in plain, accessible language suitable for a curious student without losing factual accuracy. Include brief definitions for technical terms."
   };
-  const trimmedText = params.text.trim().slice(0, 28e3);
+  const trimmedText = params.text.normalize("NFC").trim().slice(0, 28e3);
   const metaLines = [
     `Title: ${params.title}`,
     params.authors?.length ? `Authors: ${params.authors.join(", ")}` : "",
@@ -2268,7 +3115,9 @@ ${trimmedText}
 """
 
 Please summarize strictly based on the extracted text above.`,
-        system_instruction: `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided document text. Never fabricate citations, figures, or conclusions not present in the excerpt. If the excerpt is partial (e.g., first pages only), transparently mention that the summary covers the provided portion.
+        system_instruction: `You are Iqraful Document Summarizer. Respond in clean Markdown. Base your summary strictly on the provided document text. Never fabricate citations, figures, or conclusions not present in the excerpt. If the excerpt is partial (e.g., first pages only), transparently mention that the summary covers the provided portion.
+
+${languagePolicy}
 
 Style: ${styleInstructions[style]}`,
         generation_config: { thinking_level: "low" },
@@ -2279,21 +3128,22 @@ Style: ${styleInstructions[style]}`,
   } finally {
     clearTimeout(timer);
   }
-  quotaCooldownUntil = 0;
-  lastGeminiError = null;
+  clearGeminiCooldownState();
   return {
     summary: (interaction.output_text ?? "").trim(),
     model: GEMINI_MODEL,
     style,
-    language: params.language ?? "en"
+    language: effectiveLang
   };
 }
 async function runGroundedShoppingSearch(query, language = "en") {
   if (isGeminiInQuotaCooldown()) {
-    throw new Error("429 RESOURCE_EXHAUSTED: Gemini API quota cooldown active.");
+    throw new CooldownSkipError("Gemini", getGeminiCooldownRemainingMs());
   }
   const ai = getGeminiClient();
-  const langName = LANG_NAMES[language] ?? "English";
+  const originalQuery = normalizeQueryUnicode(query);
+  const detection = resolveResponseLanguage({ query: originalQuery, uiLanguage: language });
+  const langName = LANG_NAMES2[detection.explicitTargetLanguage ?? detection.language] ?? "English";
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error("Timeout after 6000ms")), 6e3);
   let interaction;
@@ -2301,7 +3151,7 @@ async function runGroundedShoppingSearch(query, language = "en") {
     interaction = await ai.interactions.create(
       {
         model: GEMINI_MODEL,
-        input: `Search the live web for real products matching: "${query}". Respond in ${langName}. List real, currently available product names, official or major retailers, and verified guidance without inventing prices, ratings, or stock counts. If an exact live price is not verified in search results, omit it.`,
+        input: `Search the live web for real products matching: "${originalQuery}". Respond in natural ${langName} (using native Unicode script, never transliterating Bengali into English). List real, currently available product names, official or major retailers, and verified guidance without inventing prices, ratings, or stock counts. If an exact live price is not verified in search results, omit it.`,
         tools: [{ type: "google_search" }],
         generation_config: { thinking_level: "low" },
         store: false
@@ -2311,8 +3161,7 @@ async function runGroundedShoppingSearch(query, language = "en") {
   } finally {
     clearTimeout(timer);
   }
-  quotaCooldownUntil = 0;
-  lastGeminiError = null;
+  clearGeminiCooldownState();
   return {
     summary: (interaction.output_text ?? "").trim(),
     citations: extractCitations(interaction),
@@ -2328,13 +3177,6 @@ var PROVIDER_TIMEOUT_MS = {
   groq: 8500,
   openrouter: 9500
 };
-var LANG_NAMES2 = {
-  en: "English",
-  bn: "Bengali (\u09AC\u09BE\u0982\u09B2\u09BE)",
-  ar: "Arabic (\u0627\u0644\u0639\u0631\u0628\u064A\u0629)",
-  hi: "Hindi (\u0939\u093F\u0928\u094D\u0926\u0940)",
-  ur: "Urdu (\u0627\u0631\u062F\u0648)"
-};
 var PROVIDER_LABELS = {
   gemini: "Gemini",
   groq: "Groq",
@@ -2344,6 +3186,7 @@ var runtimeState = {
   gemini: {
     configured: () => isGeminiConfigured(),
     state: "unknown",
+    lastClassification: null,
     consecutiveFailures: 0,
     cooldownUntil: 0,
     lastCheckedAt: null,
@@ -2355,6 +3198,7 @@ var runtimeState = {
   groq: {
     configured: () => Boolean(process.env.GROQ_API_KEY?.trim()),
     state: "unknown",
+    lastClassification: null,
     consecutiveFailures: 0,
     cooldownUntil: 0,
     lastCheckedAt: null,
@@ -2366,6 +3210,7 @@ var runtimeState = {
   openrouter: {
     configured: () => Boolean(process.env.OPENROUTER_API_KEY?.trim()),
     state: "unknown",
+    lastClassification: null,
     consecutiveFailures: 0,
     cooldownUntil: 0,
     lastCheckedAt: null,
@@ -2375,9 +3220,11 @@ var runtimeState = {
     activeModel: null
   }
 };
-var MODEL_CACHE_TTL_MS = 10 * 6e4;
+var MODEL_CACHE_TTL_MS = 30 * 6e4;
 var groqModelsCache = null;
+var groqModelsInFlight = null;
 var openRouterFreeCache = null;
+var openRouterModelsInFlight = null;
 var GROQ_PREFERRED_MODELS = [
   "openai/gpt-oss-120b",
   "llama-3.3-70b-versatile",
@@ -2421,6 +3268,7 @@ function markSuccess(id, model, latencyMs) {
   const st = runtimeState[id];
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   st.state = "healthy";
+  st.lastClassification = "ok";
   st.consecutiveFailures = 0;
   st.cooldownUntil = 0;
   st.lastCheckedAt = nowIso;
@@ -2429,107 +3277,41 @@ function markSuccess(id, model, latencyMs) {
   st.lastError = null;
   st.activeModel = model;
 }
-function parseRetryAfterMs(headerVal) {
-  if (!headerVal) return void 0;
-  const numeric = Number(headerVal.trim());
-  if (Number.isFinite(numeric) && numeric > 0) {
-    return Math.min(numeric * 1e3, 10 * 6e4);
+function markFailure(id, classified, countFailure = true) {
+  if (classified.isCooldownSkip) {
+    return;
   }
-  const dateMs = Date.parse(headerVal);
-  if (Number.isFinite(dateMs) && dateMs > Date.now()) {
-    return Math.min(dateMs - Date.now(), 10 * 6e4);
-  }
-  return void 0;
-}
-function classifyProviderError(err) {
-  const e = err;
-  const raw = e instanceof Error ? e.message : String(e?.message ?? err ?? "Unknown provider error");
-  const lower = raw.toLowerCase();
-  const statusFromMsg = raw.match(/\b(400|401|402|403|404|429|500|502|503|504)\b/);
-  const status = typeof e?.status === "number" ? e.status : statusFromMsg ? Number(statusFromMsg[1]) : 0;
-  if (status === 400 || lower.includes("invalid_argument")) {
-    return {
-      httpStatus: 400,
-      category: "bad_request",
-      retryableSameProvider: false,
-      failover: true,
-      // Try next provider if request format failed on one provider
-      summary: "Upstream rejected request parameters (HTTP 400)."
-    };
-  }
-  if (status === 401 || status === 403 || lower.includes("api key not valid") || lower.includes("unauthorized") || lower.includes("permission_denied")) {
-    return {
-      httpStatus: status || 401,
-      category: "auth",
-      retryableSameProvider: false,
-      failover: true,
-      summary: `Authentication failed (HTTP ${status || 401}). Verify provider API key.`
-    };
-  }
-  if (status === 429 || lower.includes("rate limit") || lower.includes("resource_exhausted") || lower.includes("quota")) {
-    const isQuota = lower.includes("quota") || lower.includes("resource_exhausted") || lower.includes("exceeded your current");
-    return {
-      httpStatus: 429,
-      category: isQuota ? "quota" : "rate_limit",
-      retryAfterMs: e?.retryAfterMs,
-      retryableSameProvider: false,
-      failover: true,
-      summary: isQuota ? "API quota exhausted (HTTP 429)." : "Rate limit reached (HTTP 429)."
-    };
-  }
-  if (status === 402 || lower.includes("insufficient credits") || lower.includes("payment required")) {
-    return {
-      httpStatus: 402,
-      category: "quota",
-      retryableSameProvider: false,
-      failover: true,
-      summary: "Provider quota or credits exhausted (HTTP 402)."
-    };
-  }
-  if (lower.includes("timeout") || lower.includes("aborted") || status === 504) {
-    return {
-      httpStatus: 504,
-      category: "timeout",
-      retryableSameProvider: false,
-      failover: true,
-      summary: "Provider timed out."
-    };
-  }
-  if (status >= 500 || lower.includes("overloaded") || lower.includes("unavailable")) {
-    return {
-      httpStatus: status || 503,
-      category: "server",
-      retryableSameProvider: true,
-      failover: true,
-      summary: `Temporary upstream error (HTTP ${status || 503}).`
-    };
-  }
-  return {
-    httpStatus: status || 502,
-    category: "unknown",
-    retryableSameProvider: false,
-    failover: true,
-    summary: "Provider request failed."
-  };
-}
-function markFailure(id, classified) {
   const st = runtimeState[id];
   st.lastCheckedAt = (/* @__PURE__ */ new Date()).toISOString();
-  st.consecutiveFailures += 1;
+  st.lastClassification = classified.classification;
+  if (countFailure) {
+    st.consecutiveFailures += 1;
+  }
   st.lastError = classified.summary;
-  if (classified.category === "auth") {
+  if (classified.classification === "auth_error") {
     st.state = "auth_error";
-    st.cooldownUntil = Date.now() + 2 * 6e4;
-  } else if (classified.category === "quota") {
+    st.cooldownUntil = Date.now() + 9e4;
+  } else if (classified.classification === "model_unavailable") {
+    st.state = "model_unavailable";
+    st.cooldownUntil = Date.now() + 6e4;
+  } else if (classified.classification === "insufficient_quota") {
     st.state = "quota_exhausted";
-    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 5 * 6e4);
-  } else if (classified.category === "rate_limit") {
+    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 2 * 6e4);
+  } else if (classified.classification === "rate_limit") {
     st.state = "rate_limited";
-    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 6e4);
+    st.cooldownUntil = Date.now() + (classified.retryAfterMs ?? 3e4);
+  } else if (classified.classification === "timeout") {
+    st.state = "timeout";
+    st.cooldownUntil = Date.now() + 15e3;
+  } else if (classified.classification === "network_error") {
+    st.state = "network_error";
+    if (st.consecutiveFailures >= 2) {
+      st.cooldownUntil = Date.now() + 2e4;
+    }
   } else {
     st.state = "unavailable";
-    if (st.consecutiveFailures >= 2 || classified.category === "timeout") {
-      st.cooldownUntil = Date.now() + 45e3;
+    if (st.consecutiveFailures >= 2) {
+      st.cooldownUntil = Date.now() + 3e4;
     }
   }
 }
@@ -2541,7 +3323,10 @@ function getAiProvidersHealth() {
     const configured = st.configured();
     const circuitOpen = configured && st.cooldownUntil > now;
     const circuitState = !configured ? "disabled" : circuitOpen ? "open" : st.consecutiveFailures > 0 ? "half_open" : "closed";
-    const status = !configured ? "unconfigured" : st.state;
+    let status = !configured ? "unconfigured" : st.state;
+    if (configured && !circuitOpen && (st.state === "rate_limited" || st.state === "timeout")) {
+      status = "unknown";
+    }
     const retryAfterSec = circuitOpen ? Math.max(1, Math.ceil((st.cooldownUntil - now) / 1e3)) : 0;
     return {
       id,
@@ -2551,6 +3336,7 @@ function getAiProvidersHealth() {
       // Explicitly distinguish "key configured" from "verified capable of generating responses"
       generationVerified: configured && st.state === "healthy",
       status,
+      lastClassification: configured ? st.lastClassification : "unconfigured",
       circuitState,
       retryAfterSec,
       activeModel: st.activeModel,
@@ -2562,7 +3348,7 @@ function getAiProvidersHealth() {
   });
   const anyConfigured = providers.some((p) => p.configured);
   const anyVerifiedHealthy = providers.some((p) => p.status === "healthy");
-  const allConfiguredBlocked = anyConfigured && providers.filter((p) => p.configured).every((p) => p.status === "quota_exhausted" || p.status === "auth_error" || p.status === "rate_limited");
+  const allConfiguredBlocked = anyConfigured && providers.filter((p) => p.configured).every((p) => p.status === "quota_exhausted" || p.status === "auth_error" || p.status === "rate_limited" || p.status === "model_unavailable");
   return {
     providerOrder: order,
     anyConfigured,
@@ -2570,14 +3356,18 @@ function getAiProvidersHealth() {
     allConfiguredBlocked,
     retrievalSupport: {
       tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
-      serpapiConfigured: Boolean(process.env.SERPAPI_KEY?.trim()),
+      serpapiConfigured: Boolean(getSerpApiKey()),
       openWebRetrievalActive: true
     },
-    providers
+    providers,
+    recentDiagnostics: getRecentAiDiagnostics()
   };
 }
 function isAnyAiProviderConfigured() {
   return runtimeState.gemini.configured() || runtimeState.groq.configured() || runtimeState.openrouter.configured();
+}
+function getSerpApiKey() {
+  return process.env.SERPAPI_KEY?.trim() || process.env.SERPAPI_API_KEY?.trim() || void 0;
 }
 async function fetchJsonWithAbort(url, init, timeoutMs) {
   const controller = new AbortController();
@@ -2603,7 +3393,8 @@ async function fetchJsonWithAbort(url, init, timeoutMs) {
   }
 }
 async function retrieveWebEvidence(query, language, maxMs = 3500) {
-  const trimmed = query.trim().slice(0, 260);
+  const plan = buildMultilingualSearchPlan(query, ["en", "bn", "ar", "hi", "ur"].includes(language) ? language : "en");
+  const trimmed = plan.originalQuery.slice(0, 260);
   if (!trimmed) return { items: [], sourceLabel: "none" };
   const tavilyKey = process.env.TAVILY_API_KEY?.trim();
   if (tavilyKey) {
@@ -2618,7 +3409,6 @@ async function retrieveWebEvidence(query, language, maxMs = 3500) {
             query: trimmed,
             max_results: 6,
             include_answer: false
-            // Tavily is used for web evidence retrieval only
           })
         },
         maxMs
@@ -2640,31 +3430,73 @@ async function retrieveWebEvidence(query, language, maxMs = 3500) {
     } catch {
     }
   }
-  const wikiLang = ["en", "bn", "ar", "hi", "ur"].includes(language) ? language : "en";
+  const serpKey = getSerpApiKey();
+  if (serpKey) {
+    try {
+      const hl = ["en", "bn", "ar", "hi", "ur"].includes(plan.detectedLanguage) ? plan.detectedLanguage : "en";
+      const { data } = await fetchJsonWithAbort(
+        `https://serpapi.com/search.json?engine=google&q=${encodeURIComponent(trimmed)}&hl=${hl}&num=6&api_key=${encodeURIComponent(serpKey)}`,
+        { headers: { Accept: "application/json" } },
+        maxMs
+      );
+      const items2 = [];
+      for (const r of data.organic_results ?? []) {
+        if (r.title && r.link && isSafeHttpUrl(r.link)) {
+          items2.push({
+            title: r.title.trim(),
+            url: r.link.trim(),
+            domain: domainOf(r.link),
+            snippet: (r.snippet ?? "").replace(/\s+/g, " ").trim().slice(0, 420)
+          });
+        }
+      }
+      if (items2.length > 0) {
+        return { items: items2, sourceLabel: "SerpApi Web Retrieval" };
+      }
+    } catch {
+    }
+  }
+  const wikiLang = plan.detectedLanguage;
+  const nativeSearchTerm = plan.nativeKeywords || trimmed;
   const items = [];
   const seen = /* @__PURE__ */ new Set();
-  await Promise.all([
+  const wikiTasks = [];
+  const pushWikiItems = (targetLang, data, limit) => {
+    for (const s of (data.query?.search ?? []).slice(0, limit)) {
+      if (!s.title || !s.pageid) continue;
+      const url = `https://${targetLang}.wikipedia.org/?curid=${s.pageid}`;
+      if (seen.has(url)) continue;
+      seen.add(url);
+      items.push({
+        title: s.title,
+        url,
+        domain: `${targetLang}.wikipedia.org`,
+        snippet: (s.snippet ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 350)
+      });
+    }
+  };
+  wikiTasks.push(
     fetchJsonWithAbort(
-      `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch=${encodeURIComponent(trimmed)}`,
+      `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&format=json&utf8=1&srlimit=4&srsearch=${encodeURIComponent(nativeSearchTerm)}`,
       { headers: { "User-Agent": "IqrafulGlobalSearch/1.0" } },
       Math.min(maxMs, 2800)
-    ).then(({ data }) => {
-      for (const s of data.query?.search ?? []) {
-        if (!s.title || !s.pageid) continue;
-        const url = `https://${wikiLang}.wikipedia.org/?curid=${s.pageid}`;
-        if (seen.has(url)) continue;
-        seen.add(url);
-        items.push({
-          title: s.title,
-          url,
-          domain: `${wikiLang}.wikipedia.org`,
-          snippet: (s.snippet ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 350)
-        });
-      }
-    }).catch(() => {
-    }),
+    ).then(({ data }) => pushWikiItems(wikiLang, data, 4)).catch(() => {
+    })
+  );
+  if (plan.detectedLanguage === "bn" && plan.supplementaryEnQuery) {
+    wikiTasks.push(
+      fetchJsonWithAbort(
+        `https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&utf8=1&srlimit=3&srsearch=${encodeURIComponent(plan.supplementaryEnQuery)}`,
+        { headers: { "User-Agent": "IqrafulGlobalSearch/1.0" } },
+        Math.min(maxMs, 2800)
+      ).then(({ data }) => pushWikiItems("en", data, 3)).catch(() => {
+      })
+    );
+  }
+  const ddgQuery = plan.supplementaryEnQuery || trimmed;
+  wikiTasks.push(
     fetchJsonWithAbort(
-      `https://api.duckduckgo.com/?q=${encodeURIComponent(trimmed)}&format=json&no_html=1&skip_disambig=1`,
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(ddgQuery)}&format=json&no_html=1&skip_disambig=1`,
       { headers: { "User-Agent": "IqrafulGlobalSearch/1.0" } },
       Math.min(maxMs, 2800)
     ).then(({ data }) => {
@@ -2690,49 +3522,69 @@ async function retrieveWebEvidence(query, language, maxMs = 3500) {
       }
     }).catch(() => {
     })
-  ]);
+  );
+  await Promise.all(wikiTasks);
   return {
-    items: items.slice(0, 6),
-    sourceLabel: items.length > 0 ? "Wikipedia + DuckDuckGo Retrieval" : "none"
+    items: items.slice(0, 7),
+    sourceLabel: items.length > 0 ? plan.detectedLanguage === "bn" ? "Bengali + Global Wikipedia Retrieval" : "Wikipedia + DuckDuckGo Retrieval" : "none"
   };
+}
+function pickGroqModel(models, override) {
+  if (override && models.includes(override)) return override;
+  for (const preferred of GROQ_PREFERRED_MODELS) {
+    if (models.includes(preferred)) return preferred;
+  }
+  const qwenMatch = models.find((id) => /qwen/i.test(id));
+  if (qwenMatch) return qwenMatch;
+  const llamaMatch = models.find((id) => /llama/i.test(id));
+  if (llamaMatch) return llamaMatch;
+  return models[0] || override || GROQ_PREFERRED_MODELS[0];
 }
 async function resolveGroqModel(apiKey) {
   const override = process.env.GROQ_MODEL?.trim();
-  if (groqModelsCache && groqModelsCache.expiresAt > Date.now()) {
-    if (override && groqModelsCache.models.includes(override)) return override;
-    for (const preferred of GROQ_PREFERRED_MODELS) {
-      if (groqModelsCache.models.includes(preferred)) return preferred;
-    }
-    if (groqModelsCache.models.length > 0) return groqModelsCache.models[0];
+  if (groqModelsCache && groqModelsCache.expiresAt > Date.now() && groqModelsCache.models.length > 0) {
+    return pickGroqModel(groqModelsCache.models, override);
   }
   try {
-    const { data } = await fetchJsonWithAbort(
-      "https://api.groq.com/openai/v1/models",
-      {
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          Accept: "application/json"
+    if (!groqModelsInFlight) {
+      groqModelsInFlight = (async () => {
+        const { data } = await fetchJsonWithAbort(
+          "https://api.groq.com/openai/v1/models",
+          {
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              Accept: "application/json"
+            }
+          },
+          3500
+        );
+        const excludePattern = /whisper|guard|orpheus|tts|embed|playai|distil/i;
+        const chatModels2 = (data.data ?? []).filter((m) => m.id && m.active !== false && !excludePattern.test(m.id)).map((m) => m.id);
+        if (chatModels2.length > 0) {
+          groqModelsCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: chatModels2 };
         }
-      },
-      3500
-    );
-    const excludePattern = /whisper|guard|orpheus|tts|embed|playai|distil/i;
-    const chatModels = (data.data ?? []).filter((m) => m.id && m.active !== false && !excludePattern.test(m.id)).map((m) => m.id);
+        return chatModels2;
+      })().finally(() => {
+        groqModelsInFlight = null;
+      });
+    }
+    const chatModels = await groqModelsInFlight;
     if (chatModels.length > 0) {
-      groqModelsCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: chatModels };
-      if (override && chatModels.includes(override)) return override;
-      for (const preferred of GROQ_PREFERRED_MODELS) {
-        if (chatModels.includes(preferred)) return preferred;
-      }
-      const qwenMatch = chatModels.find((id) => /qwen/i.test(id));
-      if (qwenMatch) return qwenMatch;
-      const llamaMatch = chatModels.find((id) => /llama/i.test(id));
-      if (llamaMatch) return llamaMatch;
-      return chatModels[0];
+      return pickGroqModel(chatModels, override);
     }
   } catch (err) {
-    const classified = classifyProviderError(err);
-    if (classified.category === "auth") throw err;
+    const classified = classifyAiError(err);
+    logAiDiagnostic({
+      provider: "groq",
+      model: "model_list",
+      requestSource: "groq_model_discovery",
+      httpStatus: classified.httpStatus,
+      classification: classified.classification,
+      durationMs: 0,
+      ok: false,
+      note: classified.summary
+    });
+    if (classified.classification === "auth_error") throw err;
   }
   return override || GROQ_PREFERRED_MODELS[0];
 }
@@ -2742,30 +3594,42 @@ async function resolveOpenRouterFreeModels() {
     return override ? [override, ...openRouterFreeCache.models.filter((m) => m !== override)] : openRouterFreeCache.models;
   }
   try {
-    const { data } = await fetchJsonWithAbort(
-      "https://openrouter.ai/api/v1/models",
-      { headers: { Accept: "application/json" } },
-      3500
-    );
-    const excludePattern = /lyria|image|audio|whisper|embed|tts|rerank|toolcall/i;
-    const freeIds = (data.data ?? []).filter((m) => {
-      if (!m.id || excludePattern.test(m.id)) return false;
-      if (m.id === "openrouter/free") return true;
-      if (m.id.endsWith(":free")) return true;
-      const p = Number(m.pricing?.prompt ?? 1);
-      const c = Number(m.pricing?.completion ?? 1);
-      return p === 0 && c === 0;
-    }).map((m) => m.id);
-    if (freeIds.length > 0) {
-      const ordered = [];
-      for (const p of OPENROUTER_PREFERRED_FREE) {
-        if (freeIds.includes(p)) ordered.push(p);
-      }
-      for (const id of freeIds) {
-        if (!ordered.includes(id)) ordered.push(id);
-      }
-      openRouterFreeCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: ordered.slice(0, 8) };
-      return override ? [override, ...openRouterFreeCache.models.filter((m) => m !== override)] : openRouterFreeCache.models;
+    if (!openRouterModelsInFlight) {
+      openRouterModelsInFlight = (async () => {
+        const { data } = await fetchJsonWithAbort(
+          "https://openrouter.ai/api/v1/models",
+          { headers: { Accept: "application/json" } },
+          3500
+        );
+        const excludePattern = /lyria|image|audio|whisper|embed|tts|rerank|toolcall/i;
+        const freeIds = (data.data ?? []).filter((m) => {
+          if (!m.id || excludePattern.test(m.id)) return false;
+          if (m.id === "openrouter/free") return true;
+          if (m.id.endsWith(":free")) return true;
+          const p = Number(m.pricing?.prompt ?? 1);
+          const c = Number(m.pricing?.completion ?? 1);
+          return p === 0 && c === 0;
+        }).map((m) => m.id);
+        if (freeIds.length > 0) {
+          const ordered = [];
+          for (const p of OPENROUTER_PREFERRED_FREE) {
+            if (freeIds.includes(p)) ordered.push(p);
+          }
+          for (const id of freeIds) {
+            if (!ordered.includes(id)) ordered.push(id);
+          }
+          const top = ordered.slice(0, 8);
+          openRouterFreeCache = { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, models: top };
+          return top;
+        }
+        return [];
+      })().finally(() => {
+        openRouterModelsInFlight = null;
+      });
+    }
+    const discovered = await openRouterModelsInFlight;
+    if (discovered.length > 0) {
+      return override ? [override, ...discovered.filter((m) => m !== override)] : discovered;
     }
   } catch {
   }
@@ -2774,15 +3638,16 @@ async function resolveOpenRouterFreeModels() {
 function buildOpenAiMessages(params) {
   const evidenceBlock = params.evidence.length > 0 ? `
 
-Retrieved web evidence (cite using [1], [2], etc. ONLY when supported; never invent URLs or facts not in these sources):
+Retrieved web evidence (cite using [1], [2], etc. ONLY when supported; never invent URLs or facts not in these sources. Even if some sources are in English, write your final answer strictly in the required response language):
 ${params.evidence.map((e, i) => `[${i + 1}] ${e.title} (${e.domain}) \u2014 ${e.snippet}`).join("\n")}` : "\n\nNote: Live web search grounding was unavailable for this fallback turn. Be transparent if a question depends on breaking real-time events or prices.";
   const msgs = [
     { role: "system", content: `${params.systemInstruction}${evidenceBlock}` }
   ];
   for (const h of (params.history ?? []).slice(-8)) {
-    msgs.push({ role: h.role, content: h.content.slice(0, 3500) });
+    msgs.push({ role: h.role, content: h.content.normalize("NFC").slice(0, 3500) });
   }
-  msgs.push({ role: "user", content: params.userPrompt });
+  const langReminder = params.responseLanguage === "bn" ? "\n\n[\u09A8\u09BF\u09B0\u09CD\u09A6\u09C7\u09B6\u09A8\u09BE: \u0989\u09A4\u09CD\u09A4\u09B0\u099F\u09BF \u0985\u09AC\u09B6\u09CD\u09AF\u0987 \u09B8\u09CD\u09AC\u09BE\u09AD\u09BE\u09AC\u09BF\u0995 \u0993 \u09B6\u09C1\u09A6\u09CD\u09A7 \u09AC\u09BE\u0982\u09B2\u09BE\u09A6\u09C7\u09B6\u09BF \u09AC\u09BE\u0982\u09B2\u09BE\u09AF\u09BC (\u09AC\u09BE\u0982\u09B2\u09BE \u0987\u0989\u09A8\u09BF\u0995\u09CB\u09A1\u09C7) \u09B2\u09BF\u0996\u09C1\u09A8\u0964 \u09AC\u09BE\u0982\u09B2\u09BE \u09B6\u09AC\u09CD\u09A6 \u0987\u0982\u09B0\u09C7\u099C\u09BF \u0985\u0995\u09CD\u09B7\u09B0\u09C7 (transliterate) \u09B2\u09BF\u0996\u09AC\u09C7\u09A8 \u09A8\u09BE\u0964]" : params.responseLanguage === "ar" ? "\n\n[Respond strictly in natural Arabic script.]" : params.responseLanguage === "hi" ? "\n\n[Respond strictly in natural Hindi (Devanagari script).]" : params.responseLanguage === "ur" ? "\n\n[Respond strictly in natural Urdu script.]" : "";
+  msgs.push({ role: "user", content: `${params.userPrompt}${langReminder}` });
   return msgs;
 }
 async function callGroq(params) {
@@ -2848,8 +3713,8 @@ async function callOpenRouter(params) {
       return { answer, model: data.model || model };
     } catch (err) {
       lastErr = err;
-      const cls = classifyProviderError(err);
-      if (cls.category === "auth" || cls.category === "quota") {
+      const cls = classifyAiError(err);
+      if (cls.classification === "auth_error" || cls.classification === "insufficient_quota") {
         throw err;
       }
     }
@@ -2858,13 +3723,20 @@ async function callOpenRouter(params) {
 }
 async function runMultiProviderAiSearch(params) {
   const mode = params.mode ?? "overview";
-  const language = params.language ?? "en";
+  const originalQuery = normalizeQueryUnicode(params.query);
+  const detection = resolveResponseLanguage({
+    query: originalQuery,
+    uiLanguage: params.language,
+    history: params.history
+  });
+  const language = detection.explicitTargetLanguage ?? detection.language;
+  const requestSource = params.requestSource ?? "ai_search";
   const startedAt = Date.now();
   const globalDeadline = startedAt + GLOBAL_AI_BUDGET_MS;
   const order = getAiProviderOrder();
   const attempted = [];
-  const systemInstruction = buildSystemInstruction(mode, language);
-  let promptText = params.query.trim();
+  const systemInstruction = buildSystemInstruction(mode, language, detection);
+  let promptText = originalQuery;
   if (params.targetUrl && isSafeHttpUrl(params.targetUrl)) {
     promptText = `Source URL to examine: ${params.targetUrl}
 
@@ -2878,10 +3750,11 @@ User request: ${promptText}`;
       cachedEvidence = { items: [], sourceLabel: "none" };
       return cachedEvidence;
     }
-    cachedEvidence = await retrieveWebEvidence(params.query, language, Math.min(3500, remaining - 3e3));
+    cachedEvidence = await retrieveWebEvidence(originalQuery, detection.language, Math.min(3500, remaining - 3e3));
     return cachedEvidence;
   };
   const configuredProviders = order.filter((id) => runtimeState[id].configured());
+  const unconfiguredProviders = order.filter((id) => !runtimeState[id].configured());
   if (configuredProviders.length === 0) {
     const err = new Error(
       "AI Search requires at least one configured provider key (GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY)."
@@ -2890,7 +3763,7 @@ User request: ${promptText}`;
     throw err;
   }
   const readyProviders = configuredProviders.filter((id) => !isCircuitOpen(id));
-  const candidateQueue = readyProviders.length > 0 ? readyProviders : configuredProviders.slice(0, 1);
+  const candidateQueue = readyProviders.length > 0 ? readyProviders : [...configuredProviders].sort((a, b) => runtimeState[a].cooldownUntil - runtimeState[b].cooldownUntil).slice(0, 1);
   for (let i = 0; i < candidateQueue.length; i++) {
     const providerId = candidateQueue[i];
     const remainingBudget = globalDeadline - Date.now();
@@ -2902,11 +3775,23 @@ User request: ${promptText}`;
       if (providerId === "gemini") {
         const res = await runAiSearch({
           ...params,
+          query: originalQuery,
+          language,
           timeoutMs: perProviderTimeout
         });
         const latencyMs2 = Date.now() - providerStart;
         markSuccess("gemini", res.model, latencyMs2);
-        attempted.push({ provider: "gemini", ok: true });
+        logAiDiagnostic({
+          provider: "gemini",
+          model: res.model,
+          requestSource,
+          httpStatus: 200,
+          classification: "ok",
+          durationMs: latencyMs2,
+          ok: true,
+          fallbackUsed: isFallback
+        });
+        attempted.push({ provider: "gemini", ok: true, classification: "ok", httpStatus: 200 });
         return {
           answer: res.answer,
           citations: res.citations,
@@ -2918,6 +3803,8 @@ User request: ${promptText}`;
           groundedBy: "Google Search Grounding",
           mode,
           language,
+          originalQuery,
+          detectedLanguage: detection.language,
           latencyMs: Date.now() - startedAt,
           attemptedProviders: attempted
         };
@@ -2925,24 +3812,36 @@ User request: ${promptText}`;
       const evidence = await ensureEvidence();
       const postEvidenceTimeout = Math.min(perProviderTimeout, globalDeadline - Date.now() - 400);
       if (postEvidenceTimeout < 1500) {
-        throw new Error("Timeout budget exhausted before fallback call.");
+        throw new Error("Timeout after budget exhausted before fallback call.");
       }
       const completion = providerId === "groq" ? await callGroq({
         systemInstruction,
         userPrompt: promptText,
         history: params.history,
         evidence: evidence.items,
-        timeoutMs: postEvidenceTimeout
+        timeoutMs: postEvidenceTimeout,
+        responseLanguage: language
       }) : await callOpenRouter({
         systemInstruction,
         userPrompt: promptText,
         history: params.history,
         evidence: evidence.items,
-        timeoutMs: postEvidenceTimeout
+        timeoutMs: postEvidenceTimeout,
+        responseLanguage: language
       });
       const latencyMs = Date.now() - providerStart;
       markSuccess(providerId, completion.model, latencyMs);
-      attempted.push({ provider: providerId, ok: true });
+      logAiDiagnostic({
+        provider: providerId,
+        model: completion.model,
+        requestSource,
+        httpStatus: 200,
+        classification: "ok",
+        durationMs: latencyMs,
+        ok: true,
+        fallbackUsed: isFallback
+      });
+      attempted.push({ provider: providerId, ok: true, classification: "ok", httpStatus: 200 });
       const citations = evidence.items.map((item) => ({
         title: item.title,
         url: item.url,
@@ -2959,52 +3858,105 @@ User request: ${promptText}`;
         groundedBy: evidence.sourceLabel !== "none" ? evidence.sourceLabel : "Model knowledge (no live web evidence retrieved)",
         mode,
         language,
+        originalQuery,
+        detectedLanguage: detection.language,
         latencyMs: Date.now() - startedAt,
         attemptedProviders: attempted
       };
     } catch (err) {
-      const classified = classifyProviderError(err);
-      markFailure(providerId, classified);
-      attempted.push({ provider: providerId, ok: false, error: classified.summary });
-      if (classified.retryableSameProvider && globalDeadline - Date.now() > 1e4) {
+      const durationMs = Date.now() - providerStart;
+      const classified = classifyAiError(err);
+      markFailure(providerId, classified, true);
+      logAiDiagnostic({
+        provider: providerId,
+        model: runtimeState[providerId].activeModel || (providerId === "gemini" ? GEMINI_MODEL : "auto"),
+        requestSource,
+        httpStatus: classified.httpStatus,
+        classification: classified.classification,
+        durationMs,
+        ok: false,
+        fallbackUsed: isFallback,
+        note: classified.summary
+      });
+      attempted.push({
+        provider: providerId,
+        ok: false,
+        classification: classified.classification,
+        httpStatus: classified.httpStatus,
+        error: classified.summary
+      });
+      if (classified.retryableSameProvider && providerId === "gemini" && globalDeadline - Date.now() > 1e4) {
         await new Promise((r) => setTimeout(r, 250));
+        const retryStart = Date.now();
         try {
-          if (providerId === "gemini") {
-            const retryRes = await runAiSearch({ ...params, timeoutMs: 7e3 });
-            markSuccess("gemini", retryRes.model, Date.now() - providerStart);
-            attempted[attempted.length - 1] = { provider: "gemini", ok: true };
-            return {
-              answer: retryRes.answer,
-              citations: retryRes.citations,
-              model: retryRes.model,
-              provider: "gemini",
-              providerLabel: PROVIDER_LABELS.gemini,
-              answerType: "ai_synthesis",
-              fallbackUsed: isFallback,
-              groundedBy: "Google Search Grounding",
-              mode,
-              language,
-              latencyMs: Date.now() - startedAt,
-              attemptedProviders: attempted
-            };
-          }
+          const retryRes = await runAiSearch({ ...params, query: originalQuery, language, timeoutMs: 7e3 });
+          markSuccess("gemini", retryRes.model, Date.now() - providerStart);
+          logAiDiagnostic({
+            provider: "gemini",
+            model: retryRes.model,
+            requestSource: `${requestSource}_retry`,
+            httpStatus: 200,
+            classification: "ok",
+            durationMs: Date.now() - retryStart,
+            ok: true,
+            fallbackUsed: isFallback
+          });
+          attempted[attempted.length - 1] = { provider: "gemini", ok: true, classification: "ok", httpStatus: 200 };
+          return {
+            answer: retryRes.answer,
+            citations: retryRes.citations,
+            model: retryRes.model,
+            provider: "gemini",
+            providerLabel: PROVIDER_LABELS.gemini,
+            answerType: "ai_synthesis",
+            fallbackUsed: isFallback,
+            groundedBy: "Google Search Grounding",
+            mode,
+            language,
+            originalQuery,
+            detectedLanguage: detection.language,
+            latencyMs: Date.now() - startedAt,
+            attemptedProviders: attempted
+          };
         } catch (retryErr) {
-          const retryCls = classifyProviderError(retryErr);
-          markFailure(providerId, retryCls);
-          attempted[attempted.length - 1] = { provider: providerId, ok: false, error: retryCls.summary };
+          const retryCls = classifyAiError(retryErr);
+          markFailure(providerId, retryCls, false);
+          logAiDiagnostic({
+            provider: "gemini",
+            model: GEMINI_MODEL,
+            requestSource: `${requestSource}_retry`,
+            httpStatus: retryCls.httpStatus,
+            classification: retryCls.classification,
+            durationMs: Date.now() - retryStart,
+            ok: false,
+            fallbackUsed: isFallback,
+            note: retryCls.summary
+          });
+          attempted[attempted.length - 1] = {
+            provider: "gemini",
+            ok: false,
+            classification: retryCls.classification,
+            httpStatus: retryCls.httpStatus,
+            error: retryCls.summary
+          };
         }
       }
       if (!classified.failover) break;
     }
   }
-  const allQuota = attempted.length > 0 && attempted.every((a) => (a.error ?? "").toLowerCase().includes("quota") || (a.error ?? "").includes("429"));
-  const detailLines = attempted.map((a) => `${PROVIDER_LABELS[a.provider]}: ${a.error || "unavailable"}`).join("; ");
-  const missingFallbacks = DEFAULT_ORDER.filter((id) => !runtimeState[id].configured());
-  const hint = missingFallbacks.length > 0 ? ` Configure ${missingFallbacks.map((id) => id === "groq" ? "GROQ_API_KEY" : id === "openrouter" ? "OPENROUTER_API_KEY" : "GEMINI_API_KEY").join(" or ")} for automatic fallback.` : "";
-  const finalErr = new Error(
-    allQuota ? `AI Search is temporarily paused because all active AI providers reached their quota or rate limits (${detailLines}).${hint}` : `All configured AI providers are temporarily unavailable (${detailLines}).${hint}`
-  );
-  finalErr.status = allQuota ? 429 : 503;
+  const realAttempts = attempted.filter((a) => a.classification !== "cooldown_skipped");
+  const allQuota = realAttempts.length > 0 && realAttempts.every((a) => a.classification === "insufficient_quota");
+  const allRateOrQuota = realAttempts.length > 0 && realAttempts.every((a) => a.classification === "insufficient_quota" || a.classification === "rate_limit");
+  const allCooldownSkipped = attempted.length > 0 && realAttempts.length === 0;
+  const detailParts = attempted.map((a) => `${PROVIDER_LABELS[a.provider]}: ${a.error || "unavailable"}`);
+  for (const u of unconfiguredProviders) {
+    detailParts.push(`${PROVIDER_LABELS[u]}: not configured`);
+  }
+  const detailLines = detailParts.join("; ");
+  const hint = unconfiguredProviders.length > 0 ? ` Configure ${unconfiguredProviders.map((id) => id === "groq" ? "GROQ_API_KEY" : id === "openrouter" ? "OPENROUTER_API_KEY" : "GEMINI_API_KEY").join(" or ")} for automatic fallback.` : "";
+  const message = allQuota ? `Configured AI providers reported insufficient quota or credits (${detailLines}).${hint}` : allRateOrQuota ? `Temporary rate limit reached on active AI provider(s) (${detailLines}). Please wait a moment and try again.${hint}` : allCooldownSkipped ? `AI provider(s) are briefly paused after an earlier error (${detailLines}). Please retry shortly.${hint}` : `AI Search could not complete right now (${detailLines}).${hint}`;
+  const finalErr = new Error(message);
+  finalErr.status = allQuota || allRateOrQuota ? 429 : 503;
   finalErr.attemptedProviders = attempted;
   throw finalErr;
 }
@@ -3012,26 +3964,36 @@ async function runMultiProviderDocumentSummary(params) {
   const startedAt = Date.now();
   const globalDeadline = startedAt + GLOBAL_AI_BUDGET_MS;
   const order = getAiProviderOrder();
-  const langName = LANG_NAMES2[params.language ?? "en"] ?? "English";
+  const detection = resolveResponseLanguage({
+    query: params.title,
+    uiLanguage: params.language,
+    documentText: params.text
+  });
+  const effectiveLang = detection.explicitTargetLanguage ?? detection.language;
+  const languagePolicy = buildLanguagePolicyInstruction(detection);
   const configured = order.filter((id) => runtimeState[id].configured());
   if (configured.length === 0) {
     const err = new Error("Document summarization requires an AI provider key on the server.");
     err.status = 503;
     throw err;
   }
-  const systemInstruction = `You are Iqraful Document Summarizer. Respond in ${langName} in clean Markdown. Base your summary strictly on the provided excerpt. Never invent citations or numbers not in the text. Style: ${params.style ?? "executive"}.`;
+  const systemInstruction = `You are Iqraful Document Summarizer. Respond in clean Markdown. Base your summary strictly on the provided excerpt. Never invent citations or numbers not in the text.
+
+${languagePolicy}
+
+Style: ${params.style ?? "executive"}.`;
   const userPrompt = `Title: ${params.title}
 ${params.authors?.length ? `Authors: ${params.authors.join(", ")}
 ` : ""}${params.year ? `Year: ${params.year}
 ` : ""}
 Excerpt:
 """
-${params.text.trim().slice(0, 2e4)}
+${params.text.normalize("NFC").trim().slice(0, 2e4)}
 """
 
 Summarize strictly based on the excerpt above.`;
   const ready = configured.filter((id) => !isCircuitOpen(id));
-  const queue = ready.length > 0 ? ready : configured.slice(0, 1);
+  const queue = ready.length > 0 ? ready : [...configured].sort((a, b) => runtimeState[a].cooldownUntil - runtimeState[b].cooldownUntil).slice(0, 1);
   const errors = [];
   for (const id of queue) {
     const remaining = globalDeadline - Date.now();
@@ -3040,28 +4002,62 @@ Summarize strictly based on the excerpt above.`;
     const timeoutMs = Math.min(PROVIDER_TIMEOUT_MS[id], remaining - 500);
     try {
       if (id === "gemini") {
-        const res2 = await runDocumentSummary({ ...params, timeoutMs });
-        markSuccess("gemini", res2.model, Date.now() - tStart);
+        const res2 = await runDocumentSummary({ ...params, language: effectiveLang, timeoutMs });
+        const durationMs2 = Date.now() - tStart;
+        markSuccess("gemini", res2.model, durationMs2);
+        logAiDiagnostic({
+          provider: "gemini",
+          model: res2.model,
+          requestSource: "document_summary",
+          httpStatus: 200,
+          classification: "ok",
+          durationMs: durationMs2,
+          ok: true
+        });
         return { ...res2, provider: "gemini", providerLabel: PROVIDER_LABELS.gemini };
       }
-      const res = id === "groq" ? await callGroq({ systemInstruction, userPrompt, evidence: [], timeoutMs }) : await callOpenRouter({ systemInstruction, userPrompt, evidence: [], timeoutMs });
-      markSuccess(id, res.model, Date.now() - tStart);
+      const res = id === "groq" ? await callGroq({ systemInstruction, userPrompt, evidence: [], timeoutMs, responseLanguage: effectiveLang }) : await callOpenRouter({ systemInstruction, userPrompt, evidence: [], timeoutMs, responseLanguage: effectiveLang });
+      const durationMs = Date.now() - tStart;
+      markSuccess(id, res.model, durationMs);
+      logAiDiagnostic({
+        provider: id,
+        model: res.model,
+        requestSource: "document_summary",
+        httpStatus: 200,
+        classification: "ok",
+        durationMs,
+        ok: true
+      });
       return {
         summary: res.answer,
         model: res.model,
         provider: id,
         providerLabel: PROVIDER_LABELS[id],
         style: params.style ?? "executive",
-        language: params.language ?? "en"
+        language: effectiveLang
       };
     } catch (err) {
-      const cls = classifyProviderError(err);
-      markFailure(id, cls);
-      errors.push(`${PROVIDER_LABELS[id]}: ${cls.summary}`);
+      const durationMs = Date.now() - tStart;
+      const cls = classifyAiError(err);
+      markFailure(id, cls, true);
+      logAiDiagnostic({
+        provider: id,
+        model: runtimeState[id].activeModel || (id === "gemini" ? GEMINI_MODEL : "auto"),
+        requestSource: "document_summary",
+        httpStatus: cls.httpStatus,
+        classification: cls.classification,
+        durationMs,
+        ok: false,
+        note: cls.summary
+      });
+      errors.push({ provider: id, classification: cls.classification, summary: cls.summary });
     }
   }
-  const finalErr = new Error(`Document summarization is temporarily unavailable (${errors.join("; ")}).`);
-  finalErr.status = errors.some((e) => e.includes("429") || e.toLowerCase().includes("quota")) ? 429 : 503;
+  const realErrors = errors.filter((e) => e.classification !== "cooldown_skipped");
+  const allRateOrQuota = realErrors.length > 0 && realErrors.every((e) => e.classification === "rate_limit" || e.classification === "insufficient_quota");
+  const detailLines = errors.map((e) => `${PROVIDER_LABELS[e.provider]}: ${e.summary}`).join("; ");
+  const finalErr = new Error(`Document summarization is temporarily unavailable (${detailLines}).`);
+  finalErr.status = allRateOrQuota ? 429 : 503;
   throw finalErr;
 }
 
@@ -3102,10 +4098,10 @@ function getLiveTokenClient() {
   return cachedTokenClient;
 }
 function buildLiveSystemInstruction(language) {
-  const langName = LANG_NAMES3[language] ?? "English";
+  const safeLang = sanitizeSupportedLanguage(language);
   return [
     "You are Iqraful Live, the real-time voice assistant for Iqraful Global AI Search.",
-    `Respond naturally in spoken ${langName} unless the user asks you to switch languages.`,
+    buildLiveVoiceLanguagePolicy(safeLang),
     "Keep answers conversational, clear, concise, and helpful for voice listening\u2014avoid long markdown tables, raw URLs, or noisy formatting.",
     "Never invent facts, statistics, or citations; if you are unsure about live real-time data, say so clearly."
   ].join(" ");
@@ -3359,6 +4355,7 @@ var DEFAULT_UA = "IqrafulGlobalSearch/1.0 (+https://iqraful.search; Arif Bin You
 var gdeltCooldownUntil = 0;
 var newsCache = /* @__PURE__ */ new Map();
 var trendingCache = null;
+var trendingInFlight = null;
 function withTimeout(promise, ms) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`Timeout after ${ms}ms`)), ms);
@@ -3419,6 +4416,9 @@ function domainOf2(urlStr) {
     return "";
   }
 }
+function getSerpApiKey2() {
+  return process.env.SERPAPI_KEY?.trim() || process.env.SERPAPI_API_KEY?.trim() || void 0;
+}
 function getProvidersStatus() {
   return {
     gemini: { configured: isGeminiConfigured(), envVar: "GEMINI_API_KEY", role: "Primary AI Search, Grounding, Vision & Live Voice" },
@@ -3429,7 +4429,7 @@ function getProvidersStatus() {
     unsplash: { configured: Boolean(process.env.UNSPLASH_ACCESS_KEY?.trim()), envVar: "UNSPLASH_ACCESS_KEY", role: "Image Search Upgrade" },
     pixabay: { configured: Boolean(process.env.PIXABAY_API_KEY?.trim()), envVar: "PIXABAY_API_KEY", role: "Image Search Upgrade" },
     youtube: { configured: Boolean(process.env.YOUTUBE_API_KEY?.trim()), envVar: "YOUTUBE_API_KEY", role: "YouTube Data API v3" },
-    serpapi: { configured: Boolean(process.env.SERPAPI_KEY?.trim()), envVar: "SERPAPI_KEY", role: "Shopping Merchant Feed" },
+    serpapi: { configured: Boolean(getSerpApiKey2()), envVar: "SERPAPI_KEY", role: "Shopping Merchant Feed & Web Evidence Fallback" },
     openApisActive: [
       "DuckDuckGo Instant Answer",
       "Wikipedia OpenSearch",
@@ -3444,12 +4444,13 @@ function getProvidersStatus() {
   };
 }
 async function searchSuggestions(query, language = "en") {
-  const q = query.trim();
+  const q = normalizeQueryUnicode(query);
   if (q.length < 2) return [];
-  const wikiLang = ["en", "bn", "ar", "hi", "ur"].includes(language) ? language : "en";
+  const plan = buildMultilingualSearchPlan(q, sanitizeSupportedLanguage(language));
+  const wikiLang = plan.detectedLanguage;
   try {
     const data = await fetchJsonWithTimeout(
-      `https://${wikiLang}.wikipedia.org/w/api.php?action=opensearch&limit=8&namespace=0&format=json&search=${encodeURIComponent(q)}`,
+      `https://${wikiLang}.wikipedia.org/w/api.php?action=opensearch&limit=8&namespace=0&format=json&utf8=1&search=${encodeURIComponent(q)}`,
       {},
       4e3
     );
@@ -3472,9 +4473,11 @@ async function searchSuggestions(query, language = "en") {
   return [];
 }
 async function searchWeb(params) {
-  const rawQuery = params.query.trim();
+  const rawQuery = normalizeQueryUnicode(params.query);
+  const plan = buildMultilingualSearchPlan(rawQuery, sanitizeSupportedLanguage(params.language));
   const effectiveQuery = params.domainFilter?.trim() ? `${rawQuery} site:${params.domainFilter.trim().replace(/^https?:\/\//, "").split("/")[0]}` : rawQuery;
-  const lang = ["en", "bn", "ar", "hi", "ur"].includes(params.language ?? "") ? params.language : "en";
+  const lang = plan.detectedLanguage;
+  const nativeWikiQuery = plan.nativeKeywords || rawQuery;
   const page = Math.max(1, Math.min(5, params.page ?? 1));
   const results = [];
   const providersUsed = [];
@@ -3542,7 +4545,7 @@ async function searchWeb(params) {
     }
   }
   const parallelTasks = [];
-  if (isGeminiConfigured() && !isGeminiInQuotaCooldown() && page === 1 && (results.length < 6 || !aiOverview)) {
+  if (params.includeAi && isGeminiConfigured() && !isGeminiInQuotaCooldown() && page === 1 && !aiOverview) {
     parallelTasks.push(
       withTimeout(runGroundedWebSearch(effectiveQuery, lang), 4e3).then((grounded) => {
         if (grounded.overview && !aiOverview) aiOverview = grounded.overview;
@@ -3557,13 +4560,13 @@ async function searchWeb(params) {
         }
         if (grounded.citations.length > 0) providersUsed.push("Gemini Google Search Grounding");
       }).catch((err) => {
-        handleGeminiError(err);
+        handleGeminiError(err, "web_search_grounding");
       })
     );
   }
   parallelTasks.push(
     fetchJsonWithTimeout(
-      `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(rawQuery)}&srlimit=8&sroffset=${(page - 1) * 8}&format=json&utf8=1`
+      `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(nativeWikiQuery)}&srlimit=8&sroffset=${(page - 1) * 8}&format=json&utf8=1`
     ).then((wiki) => {
       const items = wiki.query?.search ?? [];
       for (const item of items) {
@@ -3574,17 +4577,40 @@ async function searchWeb(params) {
           domain: `${lang}.wikipedia.org`,
           snippet: stripTags(item.snippet),
           publishedAt: item.timestamp ? item.timestamp.slice(0, 10) : void 0,
-          source: "Wikipedia"
+          source: lang === "bn" ? "\u09AC\u09BE\u0982\u09B2\u09BE Wikipedia" : "Wikipedia"
         });
       }
-      if (items.length > 0) providersUsed.push("Wikipedia");
+      if (items.length > 0) providersUsed.push(lang === "bn" ? "\u09AC\u09BE\u0982\u09B2\u09BE Wikipedia" : "Wikipedia");
     }).catch(() => {
     })
   );
-  if (page === 1) {
+  if (lang === "bn" && plan.supplementaryEnQuery && page === 1) {
     parallelTasks.push(
       fetchJsonWithTimeout(
-        `https://api.duckduckgo.com/?q=${encodeURIComponent(rawQuery)}&format=json&no_redirect=1&no_html=1`
+        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(plan.supplementaryEnQuery)}&srlimit=4&format=json&utf8=1`
+      ).then((wiki) => {
+        const items = wiki.query?.search ?? [];
+        for (const item of items) {
+          const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(item.title.replace(/ /g, "_"))}`;
+          pushUnique({
+            title: `${item.title} \u2014 Wikipedia`,
+            url,
+            domain: "en.wikipedia.org",
+            snippet: stripTags(item.snippet),
+            publishedAt: item.timestamp ? item.timestamp.slice(0, 10) : void 0,
+            source: "English Wikipedia"
+          });
+        }
+        if (items.length > 0) providersUsed.push("English Wikipedia");
+      }).catch(() => {
+      })
+    );
+  }
+  if (page === 1) {
+    const ddgQuery = plan.supplementaryEnQuery || rawQuery;
+    parallelTasks.push(
+      fetchJsonWithTimeout(
+        `https://api.duckduckgo.com/?q=${encodeURIComponent(ddgQuery)}&format=json&no_redirect=1&no_html=1`
       ).then((ddg) => {
         let added = 0;
         if (ddg.AbstractText && ddg.AbstractURL) {
@@ -3616,9 +4642,17 @@ async function searchWeb(params) {
   }
   await Promise.all(parallelTasks);
   const filteredResults = params.domainFilter?.trim() ? results.filter((r) => r.domain.toLowerCase().includes(params.domainFilter.trim().toLowerCase())) : results;
+  if (lang === "bn") {
+    filteredResults.sort((a, b) => {
+      const aBn = hasBengaliScript(a.title) || hasBengaliScript(a.snippet) || a.domain.startsWith("bn.") ? 1 : 0;
+      const bBn = hasBengaliScript(b.title) || hasBengaliScript(b.snippet) || b.domain.startsWith("bn.") ? 1 : 0;
+      return bBn - aBn;
+    });
+  }
   const related = await searchSuggestions(rawQuery, lang);
   return {
     query: rawQuery,
+    detectedLanguage: lang,
     page,
     providers: Array.from(new Set(providersUsed)),
     aiOverview,
@@ -3626,20 +4660,23 @@ async function searchWeb(params) {
     relatedSearches: related.filter((s) => s.toLowerCase() !== rawQuery.toLowerCase()).slice(0, 6)
   };
 }
-async function searchImages(query, page = 1) {
+async function searchImages(query, page = 1, language = "en") {
+  const originalQuery = normalizeQueryUnicode(query);
+  const plan = buildMultilingualSearchPlan(originalQuery, sanitizeSupportedLanguage(language));
+  const mediaQuery = plan.detectedLanguage === "bn" && plan.supplementaryEnQuery ? plan.supplementaryEnQuery : originalQuery;
   const results = [];
   const providers = [];
   const unsplashKey = process.env.UNSPLASH_ACCESS_KEY?.trim();
   if (unsplashKey) {
     try {
       const data = await fetchJsonWithTimeout(
-        `https://api.unsplash.com/search/photos?query=${encodeURIComponent(query)}&page=${page}&per_page=18`,
+        `https://api.unsplash.com/search/photos?query=${encodeURIComponent(mediaQuery)}&page=${page}&per_page=18`,
         { headers: { Authorization: `Client-ID ${unsplashKey}` } }
       );
       for (const item of data.results ?? []) {
         if (item.urls?.regular && item.links?.html && isSafeHttpUrl(item.urls.regular) && isSafeHttpUrl(item.links.html)) {
           results.push({
-            title: item.alt_description || item.description || query,
+            title: item.alt_description || item.description || originalQuery,
             imageUrl: item.urls.regular,
             thumbUrl: item.urls.small && isSafeHttpUrl(item.urls.small) ? item.urls.small : item.urls.regular,
             sourceUrl: item.links.html,
@@ -3659,12 +4696,12 @@ async function searchImages(query, page = 1) {
   if (pixabayKey && results.length < 12) {
     try {
       const data = await fetchJsonWithTimeout(
-        `https://pixabay.com/api/?key=${encodeURIComponent(pixabayKey)}&q=${encodeURIComponent(query)}&image_type=photo&page=${page}&per_page=18&safesearch=true`
+        `https://pixabay.com/api/?key=${encodeURIComponent(pixabayKey)}&q=${encodeURIComponent(mediaQuery)}&image_type=photo&page=${page}&per_page=18&safesearch=true`
       );
       for (const h of data.hits ?? []) {
         if (h.webformatURL && h.pageURL && isSafeHttpUrl(h.webformatURL) && isSafeHttpUrl(h.pageURL)) {
           results.push({
-            title: h.tags || query,
+            title: h.tags || originalQuery,
             imageUrl: h.largeImageURL && isSafeHttpUrl(h.largeImageURL) ? h.largeImageURL : h.webformatURL,
             thumbUrl: h.webformatURL,
             sourceUrl: h.pageURL,
@@ -3680,50 +4717,66 @@ async function searchImages(query, page = 1) {
     } catch {
     }
   }
-  try {
-    const offset = (page - 1) * 18;
-    const wiki = await fetchJsonWithTimeout(
-      `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(query + " filetype:bitmap")}&gsrlimit=20&gsroffset=${offset}&prop=imageinfo&iiprop=url|size|extmetadata|mime&iiurlwidth=640&format=json`
-    );
-    const pages = Object.values(wiki.query?.pages ?? {});
-    let count = 0;
-    for (const p of pages) {
-      const info = p.imageinfo?.[0];
-      if (!info?.thumburl || !info.descriptionurl || !isSafeHttpUrl(info.thumburl) || !isSafeHttpUrl(info.descriptionurl)) continue;
-      if (info.width && info.width < 200) continue;
-      results.push({
-        title: p.title.replace(/^File:/, "").replace(/\.[a-zA-Z0-9]+$/, "").replace(/_/g, " "),
-        imageUrl: info.url && isSafeHttpUrl(info.url) ? info.url : info.thumburl,
-        thumbUrl: info.thumburl,
-        sourceUrl: info.descriptionurl,
-        width: info.width,
-        height: info.height,
-        license: stripTags(info.extmetadata?.LicenseShortName?.value ?? "Wikimedia Commons"),
-        author: stripTags(info.extmetadata?.Artist?.value ?? ""),
-        provider: "Wikimedia Commons"
-      });
-      count++;
+  const seenSourceUrls = /* @__PURE__ */ new Set();
+  const runCommonsSearch = async (term, limit) => {
+    try {
+      const offset = (page - 1) * 18;
+      const wiki = await fetchJsonWithTimeout(
+        `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(term + " filetype:bitmap")}&gsrlimit=${limit}&gsroffset=${offset}&prop=imageinfo&iiprop=url|size|extmetadata|mime&iiurlwidth=640&format=json`
+      );
+      const pages = Object.values(wiki.query?.pages ?? {});
+      let count = 0;
+      for (const p of pages) {
+        const info = p.imageinfo?.[0];
+        if (!info?.thumburl || !info.descriptionurl || !isSafeHttpUrl(info.thumburl) || !isSafeHttpUrl(info.descriptionurl)) continue;
+        if (info.width && info.width < 200) continue;
+        if (seenSourceUrls.has(info.descriptionurl)) continue;
+        seenSourceUrls.add(info.descriptionurl);
+        results.push({
+          title: p.title.replace(/^File:/, "").replace(/\.[a-zA-Z0-9]+$/, "").replace(/_/g, " "),
+          imageUrl: info.url && isSafeHttpUrl(info.url) ? info.url : info.thumburl,
+          thumbUrl: info.thumburl,
+          sourceUrl: info.descriptionurl,
+          width: info.width,
+          height: info.height,
+          license: stripTags(info.extmetadata?.LicenseShortName?.value ?? "Wikimedia Commons"),
+          author: stripTags(info.extmetadata?.Artist?.value ?? ""),
+          provider: "Wikimedia Commons"
+        });
+        count++;
+      }
+      if (count > 0 && !providers.includes("Wikimedia Commons")) providers.push("Wikimedia Commons");
+    } catch {
     }
-    if (count > 0) providers.push("Wikimedia Commons");
-  } catch {
+  };
+  await runCommonsSearch(plan.nativeKeywords || originalQuery, 14);
+  if (results.length < 10 && plan.detectedLanguage === "bn" && plan.supplementaryEnQuery) {
+    await runCommonsSearch(plan.supplementaryEnQuery, 14);
   }
-  return { query, page, providers, results };
+  return { query: originalQuery, detectedLanguage: plan.detectedLanguage, page, providers, results };
 }
-async function searchVideos(query, page = 1) {
+async function searchVideos(query, page = 1, language = "en") {
+  const originalQuery = normalizeQueryUnicode(query);
+  const plan = buildMultilingualSearchPlan(originalQuery, sanitizeSupportedLanguage(language));
   const results = [];
   const providers = [];
+  const seenUrls = /* @__PURE__ */ new Set();
   const ytKey = process.env.YOUTUBE_API_KEY?.trim();
   if (ytKey) {
     try {
+      const ytLangParam = plan.detectedLanguage === "bn" ? "&relevanceLanguage=bn" : "";
       const data = await fetchJsonWithTimeout(
-        `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=${encodeURIComponent(query)}&key=${encodeURIComponent(ytKey)}`
+        `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=${encodeURIComponent(originalQuery)}${ytLangParam}&key=${encodeURIComponent(ytKey)}`
       );
       for (const item of data.items ?? []) {
         const videoId = item.id?.videoId;
         if (!videoId || !item.snippet?.title) continue;
+        const url = `https://www.youtube.com/watch?v=${videoId}`;
+        if (seenUrls.has(url)) continue;
+        seenUrls.add(url);
         results.push({
           title: stripTags(item.snippet.title),
-          url: `https://www.youtube.com/watch?v=${videoId}`,
+          url,
           thumbUrl: item.snippet.thumbnails?.high?.url || item.snippet.thumbnails?.medium?.url || "",
           channel: item.snippet.channelTitle || "YouTube",
           description: stripTags(item.snippet.description ?? ""),
@@ -3735,29 +4788,38 @@ async function searchVideos(query, page = 1) {
     } catch {
     }
   }
-  try {
-    const ia = await fetchJsonWithTimeout(
-      `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${query}) AND mediatype:movies`)}&fl[]=identifier,title,description,creator,publicdate&rows=12&page=${page}&output=json`
-    );
-    const docs = ia.response?.docs ?? [];
-    for (const d of docs) {
-      if (!d.identifier || !d.title) continue;
-      const desc = Array.isArray(d.description) ? d.description.join(" ") : d.description ?? "";
-      const creator = Array.isArray(d.creator) ? d.creator[0] : d.creator ?? "Internet Archive";
-      results.push({
-        title: stripTags(d.title),
-        url: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
-        thumbUrl: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`,
-        channel: stripTags(creator || "Internet Archive"),
-        description: stripTags(desc).slice(0, 220),
-        publishedAt: d.publicdate ? d.publicdate.slice(0, 10) : void 0,
-        provider: "Internet Archive"
-      });
+  const runArchiveVideoSearch = async (term) => {
+    try {
+      const ia = await fetchJsonWithTimeout(
+        `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${term}) AND mediatype:movies`)}&fl[]=identifier,title,description,creator,publicdate&rows=12&page=${page}&output=json`
+      );
+      const docs = ia.response?.docs ?? [];
+      for (const d of docs) {
+        if (!d.identifier || !d.title) continue;
+        const url = `https://archive.org/details/${encodeURIComponent(d.identifier)}`;
+        if (seenUrls.has(url)) continue;
+        seenUrls.add(url);
+        const desc = Array.isArray(d.description) ? d.description.join(" ") : d.description ?? "";
+        const creator = Array.isArray(d.creator) ? d.creator[0] : d.creator ?? "Internet Archive";
+        results.push({
+          title: stripTags(d.title),
+          url,
+          thumbUrl: `https://archive.org/services/img/${encodeURIComponent(d.identifier)}`,
+          channel: stripTags(creator || "Internet Archive"),
+          description: stripTags(desc).slice(0, 220),
+          publishedAt: d.publicdate ? d.publicdate.slice(0, 10) : void 0,
+          provider: "Internet Archive"
+        });
+      }
+      if (docs.length > 0 && !providers.includes("Internet Archive")) providers.push("Internet Archive");
+    } catch {
     }
-    if (docs.length > 0) providers.push("Internet Archive");
-  } catch {
+  };
+  await runArchiveVideoSearch(plan.nativeKeywords || originalQuery);
+  if (results.length < 6 && plan.detectedLanguage === "bn" && plan.supplementaryEnQuery) {
+    await runArchiveVideoSearch(plan.supplementaryEnQuery);
   }
-  return { query, page, providers, results };
+  return { query: originalQuery, detectedLanguage: plan.detectedLanguage, page, providers, results };
 }
 var TOPIC_RSS_FEEDS = {
   world: [
@@ -3810,8 +4872,10 @@ function parseRssItems(xml, publisher, topic) {
 }
 async function searchNews(params) {
   const topic = (params.topic || "world").toLowerCase();
-  const query = params.query?.trim() ?? "";
-  const cacheKey = `${topic}|${query.toLowerCase()}|${(params.country ?? "").toLowerCase()}`;
+  const query = normalizeQueryUnicode(params.query ?? "");
+  const plan = buildMultilingualSearchPlan(query, sanitizeSupportedLanguage(params.language));
+  const isBangla = plan.detectedLanguage === "bn" || params.language === "bn";
+  const cacheKey = `${topic}|${isBangla ? "bn" : "global"}|${query.toLowerCase()}|${(params.country ?? "").toLowerCase()}`;
   const cached = newsCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data;
@@ -3824,8 +4888,38 @@ async function searchNews(params) {
     seen.add(item.url);
     results.push(item);
   };
-  const gdeltQuery = query ? `${query}${params.country ? ` sourcecountry:${params.country}` : ""}` : topic === "world" ? "international OR global" : topic;
   const tasks = [];
+  if (isBangla) {
+    const bnFeeds = query ? [
+      {
+        name: "Google News \u09AC\u09BE\u0982\u09B2\u09BE",
+        url: `https://news.google.com/rss/search?q=${encodeURIComponent(plan.nativeKeywords || query)}&hl=bn&gl=BD&ceid=BD:bn`,
+        prefiltered: true
+      },
+      { name: "BBC \u09AC\u09BE\u0982\u09B2\u09BE", url: "https://feeds.bbci.co.uk/bengali/rss.xml" }
+    ] : [
+      { name: "BBC \u09AC\u09BE\u0982\u09B2\u09BE", url: "https://feeds.bbci.co.uk/bengali/rss.xml" },
+      { name: "Google News \u09AC\u09BE\u0982\u09B2\u09BE", url: "https://news.google.com/rss?hl=bn&gl=BD&ceid=BD:bn" }
+    ];
+    for (const feed of bnFeeds) {
+      tasks.push(
+        fetchTextWithTimeout(feed.url, 4500).then((xml) => {
+          const parsed = parseRssItems(xml, feed.name, topic);
+          const terms = (plan.nativeKeywords || query).split(/\s+/).map((t) => t.trim()).filter((t) => t.length >= 2);
+          const filtered = !query || feed.prefiltered ? parsed : parsed.filter(
+            (i) => terms.some(
+              (term) => i.title.includes(term) || i.snippet.includes(term)
+            )
+          );
+          for (const item of filtered) pushUnique(item);
+          if (filtered.length > 0) providers.push(feed.name);
+        }).catch(() => {
+        })
+      );
+    }
+  }
+  const gdeltBaseQuery = plan.detectedLanguage === "bn" && plan.supplementaryEnQuery ? plan.supplementaryEnQuery : query;
+  const gdeltQuery = gdeltBaseQuery ? `${gdeltBaseQuery}${params.country ? ` sourcecountry:${params.country}` : ""}` : topic === "world" ? "international OR global" : topic;
   if (Date.now() >= gdeltCooldownUntil) {
     tasks.push(
       fetchJsonWithTimeout(
@@ -3859,13 +4953,14 @@ async function searchNews(params) {
     );
   }
   const feeds = TOPIC_RSS_FEEDS[topic] ?? TOPIC_RSS_FEEDS.world;
+  const globalFilterTerm = plan.detectedLanguage === "bn" && plan.supplementaryEnQuery ? plan.supplementaryEnQuery.split(/\s+/)[0] || "" : query;
   for (const feed of feeds) {
     tasks.push(
       fetchTextWithTimeout(feed.url, 4500).then((xml) => {
         const parsed = parseRssItems(xml, feed.name, topic);
-        const filtered = query ? parsed.filter(
-          (i) => i.title.toLowerCase().includes(query.toLowerCase()) || i.snippet.toLowerCase().includes(query.toLowerCase())
-        ) : parsed;
+        const filtered = query ? globalFilterTerm ? parsed.filter(
+          (i) => i.title.toLowerCase().includes(globalFilterTerm.toLowerCase()) || i.snippet.toLowerCase().includes(globalFilterTerm.toLowerCase())
+        ) : [] : isBangla ? [] : parsed;
         for (const item of filtered) pushUnique(item);
         if (filtered.length > 0) providers.push(feed.name);
       }).catch(() => {
@@ -3873,6 +4968,13 @@ async function searchNews(params) {
     );
   }
   await Promise.all(tasks);
+  if (isBangla) {
+    results.sort((a, b) => {
+      const aBn = hasBengaliScript(a.title) || a.provider.includes("\u09AC\u09BE\u0982\u09B2\u09BE") ? 1 : 0;
+      const bBn = hasBengaliScript(b.title) || b.provider.includes("\u09AC\u09BE\u0982\u09B2\u09BE") ? 1 : 0;
+      return bBn - aBn;
+    });
+  }
   const payload = { query, topic, providers: Array.from(new Set(providers)), results: results.slice(0, 24) };
   if (payload.results.length > 0) {
     newsCache.set(cacheKey, { expiresAt: Date.now() + 2 * 6e4, data: payload });
@@ -3889,13 +4991,18 @@ function reconstructAbstract(inverted) {
   }
   return words.filter(Boolean).join(" ").trim();
 }
-async function searchAcademic(query, page = 1) {
+async function searchAcademic(query, page = 1, language = "en") {
+  const originalQuery = normalizeQueryUnicode(query);
+  const plan = buildMultilingualSearchPlan(originalQuery, sanitizeSupportedLanguage(language));
+  const academicQuery = plan.detectedLanguage === "bn" && plan.supplementaryEnQuery ? plan.supplementaryEnQuery : originalQuery;
   const results = [];
   const providers = [];
   let openAlexOk = false;
   await Promise.all([
     fetchJsonWithTimeout(
-      `https://api.openalex.org/works?search=${encodeURIComponent(query)}&page=${page}&per-page=12&mailto=contact@iqraful.search`
+      `https://api.openalex.org/works?search=${encodeURIComponent(academicQuery)}&page=${page}&per-page=12&mailto=contact@iqraful.search`,
+      {},
+      4500
     ).then((data) => {
       for (const w of data.results ?? []) {
         const url = w.primary_location?.landing_page_url || w.doi || "";
@@ -3920,7 +5027,9 @@ async function searchAcademic(query, page = 1) {
     }).catch(() => {
     }),
     fetchJsonWithTimeout(
-      `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=8&offset=${(page - 1) * 8}&mailto=contact@iqraful.search`
+      `https://api.crossref.org/works?query=${encodeURIComponent(academicQuery)}&rows=8&offset=${(page - 1) * 8}&mailto=contact@iqraful.search`,
+      {},
+      4500
     ).then((data) => {
       for (const item of data.message?.items ?? []) {
         const title = item.title?.[0];
@@ -3945,7 +5054,7 @@ async function searchAcademic(query, page = 1) {
   if (!openAlexOk) {
     try {
       const xml = await fetchTextWithTimeout(
-        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(query)}&start=${(page - 1) * 8}&max_results=8`,
+        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(academicQuery)}&start=${(page - 1) * 8}&max_results=8`,
         6e3
       );
       const entries = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) ?? [];
@@ -3973,17 +5082,27 @@ async function searchAcademic(query, page = 1) {
     } catch {
     }
   }
-  return { query, page, providers, results };
+  return { query: originalQuery, detectedLanguage: plan.detectedLanguage, page, providers, results };
 }
-async function searchBooksAndPdf(query, mode, page = 1) {
+async function searchBooksAndPdf(query, mode, page = 1, language = "en") {
+  const originalQuery = normalizeQueryUnicode(query);
+  const plan = buildMultilingualSearchPlan(originalQuery, sanitizeSupportedLanguage(language));
+  const nativeTerm = plan.nativeKeywords || originalQuery;
+  const globalTerm = plan.detectedLanguage === "bn" && plan.supplementaryEnQuery ? plan.supplementaryEnQuery : originalQuery;
   const results = [];
   const providers = [];
-  if (mode === "books") {
+  const seenUrls = /* @__PURE__ */ new Set();
+  const pushBook = (item) => {
+    if (seenUrls.has(item.url)) return;
+    seenUrls.add(item.url);
+    results.push(item);
+  };
+  const queryOpenLibrary = async (term, extraParam = "") => {
     try {
-      const ol = await fetchJsonWithTimeout(`https://openlibrary.org/search.json?q=${encodeURIComponent(query)}&page=${page}&limit=16`);
+      const ol = await fetchJsonWithTimeout(`https://openlibrary.org/search.json?q=${encodeURIComponent(term)}${extraParam}&page=${page}&limit=12`, {}, 4500);
       for (const d of ol.docs ?? []) {
         if (!d.title || !d.key) continue;
-        results.push({
+        pushBook({
           title: d.title,
           url: `https://openlibrary.org${d.key}`,
           authors: (d.author_name ?? []).slice(0, 4),
@@ -3995,14 +5114,15 @@ async function searchBooksAndPdf(query, mode, page = 1) {
           provider: "Open Library"
         });
       }
-      if ((ol.docs ?? []).length > 0) providers.push("Open Library");
+      if ((ol.docs ?? []).length > 0 && !providers.includes("Open Library")) providers.push("Open Library");
     } catch {
     }
-  }
-  if (mode === "pdf" || results.length < 6) {
+  };
+  const runArxivSearch = async () => {
     try {
       const xml = await fetchTextWithTimeout(
-        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(query)}&start=${(page - 1) * 10}&max_results=10`
+        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(globalTerm)}&start=${(page - 1) * 10}&max_results=10`,
+        4500
       );
       const entries = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) ?? [];
       for (const entry of entries) {
@@ -4013,7 +5133,7 @@ async function searchBooksAndPdf(query, mode, page = 1) {
         const authors = Array.from(entry.matchAll(/<name>([\s\S]*?)<\/name>/gi)).map((m) => stripTags(m[1])).slice(0, 4);
         const pdfUrl = idUrl.replace("/abs/", "/pdf/");
         if (title && isSafeHttpUrl(pdfUrl)) {
-          results.push({
+          pushBook({
             title,
             url: pdfUrl,
             authors,
@@ -4024,37 +5144,66 @@ async function searchBooksAndPdf(query, mode, page = 1) {
           });
         }
       }
-      if (entries.length > 0) providers.push("arXiv");
+      if (entries.length > 0 && !providers.includes("arXiv")) providers.push("arXiv");
     } catch {
     }
-  }
-  try {
-    const ia = await fetchJsonWithTimeout(
-      `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${query}) AND mediatype:texts AND format:PDF`)}&fl[]=identifier,title,creator,year,description&rows=10&page=${page}&output=json`
-    );
-    const docs = ia.response?.docs ?? [];
-    for (const d of docs) {
-      if (!d.identifier || !d.title) continue;
-      const authors = Array.isArray(d.creator) ? d.creator.slice(0, 3) : d.creator ? [d.creator] : [];
-      const desc = Array.isArray(d.description) ? d.description.join(" ") : d.description ?? "";
-      results.push({
-        title: stripTags(d.title),
-        url: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
-        authors: authors.map(stripTags),
-        year: d.year ? String(d.year) : void 0,
-        format: "pdf",
-        description: stripTags(desc).slice(0, 220) || "Public document available on Internet Archive.",
-        provider: "Internet Archive"
-      });
+  };
+  const runArchiveTextSearch = async (term) => {
+    try {
+      const ia = await fetchJsonWithTimeout(
+        `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${term}) AND mediatype:texts AND format:PDF`)}&fl[]=identifier,title,creator,year,description&rows=10&page=${page}&output=json`,
+        {},
+        4500
+      );
+      const docs = ia.response?.docs ?? [];
+      for (const d of docs) {
+        if (!d.identifier || !d.title) continue;
+        const authors = Array.isArray(d.creator) ? d.creator.slice(0, 3) : d.creator ? [d.creator] : [];
+        const desc = Array.isArray(d.description) ? d.description.join(" ") : d.description ?? "";
+        pushBook({
+          title: stripTags(d.title),
+          url: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
+          authors: authors.map(stripTags),
+          year: d.year ? String(d.year) : void 0,
+          format: "pdf",
+          description: stripTags(desc).slice(0, 220) || "Public document available on Internet Archive.",
+          provider: "Internet Archive"
+        });
+      }
+      if (docs.length > 0 && !providers.includes("Internet Archive")) providers.push("Internet Archive");
+    } catch {
     }
-    if (docs.length > 0) providers.push("Internet Archive");
-  } catch {
+  };
+  const parallelTasks = [];
+  if (mode === "books") {
+    if (plan.detectedLanguage === "bn") {
+      const olBnTerm = nativeTerm === "\u09AC\u0987" ? "bengali" : nativeTerm;
+      parallelTasks.push(queryOpenLibrary(olBnTerm, nativeTerm === "\u09AC\u0987" ? "&language=ben" : ""));
+      parallelTasks.push(
+        plan.supplementaryEnQuery && plan.supplementaryEnQuery !== "books" ? queryOpenLibrary(plan.supplementaryEnQuery) : queryOpenLibrary("language:ben")
+      );
+    } else {
+      parallelTasks.push(queryOpenLibrary(originalQuery));
+    }
   }
-  return { query, mode, page, providers, results };
+  parallelTasks.push(runArxivSearch());
+  if (plan.detectedLanguage === "bn") {
+    parallelTasks.push(runArchiveTextSearch(nativeTerm === "\u09AC\u0987" ? "language:ben" : nativeTerm));
+    if (plan.supplementaryEnQuery && plan.supplementaryEnQuery !== "books") {
+      parallelTasks.push(runArchiveTextSearch(plan.supplementaryEnQuery));
+    }
+  } else {
+    parallelTasks.push(runArchiveTextSearch(originalQuery));
+  }
+  await Promise.all(parallelTasks);
+  return { query: originalQuery, detectedLanguage: plan.detectedLanguage, mode, page, providers, results };
 }
-async function searchMaps(query) {
+async function searchMaps(query, language = "en") {
+  const originalQuery = normalizeQueryUnicode(query);
+  const plan = buildMultilingualSearchPlan(originalQuery, sanitizeSupportedLanguage(language));
+  const acceptLang = plan.detectedLanguage === "bn" ? "bn,en" : plan.detectedLanguage;
   const data = await fetchJsonWithTimeout(
-    `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=jsonv2&limit=12&addressdetails=1`
+    `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(originalQuery)}&format=jsonv2&limit=12&addressdetails=1&accept-language=${encodeURIComponent(acceptLang)}`
   );
   const results = (data ?? []).map((p) => ({
     placeId: String(p.place_id),
@@ -4067,16 +5216,17 @@ async function searchMaps(query) {
     osmUrl: `https://www.openstreetmap.org/?mlat=${encodeURIComponent(p.lat)}&mlon=${encodeURIComponent(p.lon)}#map=14/${encodeURIComponent(p.lat)}/${encodeURIComponent(p.lon)}`
   }));
   return {
-    query,
+    query: originalQuery,
+    detectedLanguage: plan.detectedLanguage,
     providers: ["OpenStreetMap Nominatim"],
     results
   };
 }
-async function searchShopping(query, language = "en") {
+async function searchShopping(query, language = "en", includeAi = false) {
   const products = [];
   const providers = [];
   let summary = "";
-  const serpKey = process.env.SERPAPI_KEY?.trim();
+  const serpKey = getSerpApiKey2();
   if (serpKey) {
     try {
       const data = await fetchJsonWithTimeout(
@@ -4099,7 +5249,7 @@ async function searchShopping(query, language = "en") {
     } catch {
     }
   }
-  if (products.length === 0 && isGeminiConfigured() && !isGeminiInQuotaCooldown()) {
+  if (products.length === 0 && !serpKey && isGeminiConfigured() && !isGeminiInQuotaCooldown() && includeAi) {
     try {
       const grounded = await withTimeout(runGroundedShoppingSearch(query, language), 6e3);
       summary = grounded.summary;
@@ -4114,7 +5264,7 @@ async function searchShopping(query, language = "en") {
       }
       if (grounded.citations.length > 0 || summary) providers.push("Gemini Google Search Grounding");
     } catch (err) {
-      handleGeminiError(err);
+      handleGeminiError(err, "shopping_grounding");
     }
   }
   return {
@@ -4125,44 +5275,60 @@ async function searchShopping(query, language = "en") {
     requiresMerchantKey: !serpKey
   };
 }
+async function refreshTrendingTopics() {
+  if (trendingInFlight) return trendingInFlight;
+  trendingInFlight = (async () => {
+    const trends = [];
+    const newsPreview = [];
+    const today = /* @__PURE__ */ new Date();
+    const yesterday = new Date(today.getTime() - 864e5);
+    const yyyy = yesterday.getUTCFullYear();
+    const mm = String(yesterday.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(yesterday.getUTCDate()).padStart(2, "0");
+    await Promise.all([
+      fetchJsonWithTimeout(`https://en.wikipedia.org/api/rest_v1/feed/featured/${yyyy}/${mm}/${dd}`, {}, 4e3).then((data) => {
+        const list = data.mostread?.articles ?? [];
+        for (const a of list.slice(0, 12)) {
+          const title = a.normalizedtitle || a.title?.replace(/_/g, " ") || "";
+          if (!title || title.startsWith("Main Page") || title.startsWith("Special:")) continue;
+          const url = a.content_urls?.desktop?.page;
+          trends.push({
+            title,
+            subtitle: a.description || "Most read on Wikipedia",
+            category: "web",
+            url: url && isSafeHttpUrl(url) ? url : void 0
+          });
+          if (trends.length >= 8) break;
+        }
+      }).catch(() => {
+      }),
+      searchNews({ topic: "technology" }).then((n) => {
+        newsPreview.push(...n.results.slice(0, 6));
+      }).catch(() => {
+      })
+    ]);
+    const payload = { trends, latestNews: newsPreview };
+    if (trends.length > 0 || newsPreview.length > 0) {
+      trendingCache = { expiresAt: Date.now() + 5 * 6e4, data: payload };
+    }
+    return payload;
+  })();
+  try {
+    return await trendingInFlight;
+  } finally {
+    trendingInFlight = null;
+  }
+}
 async function getTrendingTopics() {
-  if (trendingCache && trendingCache.expiresAt > Date.now()) {
+  if (trendingCache) {
+    if (trendingCache.expiresAt > Date.now()) {
+      return trendingCache.data;
+    }
+    void refreshTrendingTopics().catch(() => {
+    });
     return trendingCache.data;
   }
-  const trends = [];
-  const newsPreview = [];
-  const today = /* @__PURE__ */ new Date();
-  const yesterday = new Date(today.getTime() - 864e5);
-  const yyyy = yesterday.getUTCFullYear();
-  const mm = String(yesterday.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(yesterday.getUTCDate()).padStart(2, "0");
-  await Promise.all([
-    fetchJsonWithTimeout(`https://en.wikipedia.org/api/rest_v1/feed/featured/${yyyy}/${mm}/${dd}`, {}, 5e3).then((data) => {
-      const list = data.mostread?.articles ?? [];
-      for (const a of list.slice(0, 12)) {
-        const title = a.normalizedtitle || a.title?.replace(/_/g, " ") || "";
-        if (!title || title.startsWith("Main Page") || title.startsWith("Special:")) continue;
-        const url = a.content_urls?.desktop?.page;
-        trends.push({
-          title,
-          subtitle: a.description || "Most read on Wikipedia",
-          category: "web",
-          url: url && isSafeHttpUrl(url) ? url : void 0
-        });
-        if (trends.length >= 8) break;
-      }
-    }).catch(() => {
-    }),
-    searchNews({ topic: "technology" }).then((n) => {
-      newsPreview.push(...n.results.slice(0, 6));
-    }).catch(() => {
-    })
-  ]);
-  const payload = { trends, latestNews: newsPreview };
-  if (trends.length > 0 || newsPreview.length > 0) {
-    trendingCache = { expiresAt: Date.now() + 5 * 6e4, data: payload };
-  }
-  return payload;
+  return refreshTrendingTopics();
 }
 
 // server/app.ts
@@ -4207,8 +5373,10 @@ function createApp() {
     };
   }
   async function maybeLogSearch(req, query, category, language, provider) {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) return;
     try {
-      const user = await resolveUserFromToken(req.headers.authorization);
+      const user = await resolveUserFromToken(authHeader);
       if (user && user.id !== "admin-console") {
         await addSearchHistory(user.id, { query, category, language, provider });
       }
@@ -4219,13 +5387,14 @@ function createApp() {
     const geminiHealth = getGeminiHealthStatus();
     const aiHealth = getAiProvidersHealth();
     const geminiEntry = aiHealth.providers.find((p) => p.id === "gemini");
-    const effectiveGeminiStatus = geminiEntry?.status === "quota_exhausted" || geminiEntry?.status === "rate_limited" ? "quota_limited" : geminiEntry?.status === "auth_error" || geminiEntry?.status === "unavailable" ? geminiEntry.status : geminiHealth.status;
+    const effectiveGeminiStatus = !isGeminiConfigured() ? "unconfigured" : geminiEntry?.status === "quota_exhausted" || geminiEntry?.status === "rate_limited" || geminiEntry?.status === "auth_error" || geminiEntry?.status === "model_unavailable" || geminiEntry?.status === "unavailable" ? geminiEntry.status : geminiEntry?.status === "network_error" || geminiEntry?.status === "timeout" ? "unavailable" : geminiEntry?.status === "healthy" ? "online" : geminiHealth.status;
     res.json({
       ok: true,
       name: "Iqraful Global AI Search Engine",
       supabaseConfigured: isSupabaseConfigured(),
       geminiConfigured: isGeminiConfigured(),
       geminiStatus: effectiveGeminiStatus,
+      geminiRetryAfterSec: Math.max(geminiEntry?.retryAfterSec ?? 0, geminiHealth.retryAfterSec ?? 0),
       geminiGenerationVerified: Boolean(geminiEntry?.generationVerified),
       geminiMessage: geminiEntry?.lastError || geminiHealth.message,
       ai: aiHealth,
@@ -4264,15 +5433,25 @@ function createApp() {
         error: "Live Voice requires GEMINI_API_KEY configured on the server."
       });
     }
+    const start = Date.now();
     try {
       const issued = await mintLiveVoiceToken(parsed.data);
+      logAiDiagnostic({
+        provider: "gemini",
+        model: issued.model || LIVE_MODEL,
+        requestSource: "live_token",
+        httpStatus: 200,
+        classification: "ok",
+        durationMs: Date.now() - start,
+        ok: true
+      });
       return res.json({
         ok: true,
         ...issued
       });
     } catch (err) {
-      const mapped = handleGeminiError(err);
-      return res.status(mapped.status).json({ error: mapped.message });
+      const mapped = handleGeminiError(err, "live_token", Date.now() - start);
+      return res.status(mapped.status).json({ error: mapped.message, classification: mapped.classification });
     }
   });
   app2.use("/api/chat", rateLimit(180, 6e4), createAnonChatRouter());
@@ -4281,6 +5460,9 @@ function createApp() {
     try {
       const data = await getTrendingTopics();
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/trending", provider: "Wikipedia+GDELT", durationMs: Date.now() - start, ok: true });
+      res.removeHeader("Pragma");
+      res.setHeader("Vary", "Accept-Encoding");
+      res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=900");
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/trending", provider: "Wikipedia+GDELT", durationMs: Date.now() - start, ok: false, error: err.message });
@@ -4292,6 +5474,9 @@ function createApp() {
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     if (q.trim().length < 2) return res.json({ suggestions: [] });
     const suggestions = await searchSuggestions(q, lang);
+    res.removeHeader("Pragma");
+    res.setHeader("Vary", "Accept-Encoding");
+    res.setHeader("Cache-Control", "public, s-maxage=120, stale-while-revalidate=300");
     res.json({ suggestions });
   });
   app2.get("/api/search/web", rateLimit(60, 6e4), async (req, res) => {
@@ -4306,7 +5491,7 @@ function createApp() {
     try {
       const data = await searchWeb({ query: q, language: lang, page, domainFilter, dateFilter });
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/web", provider: data.providers.join(", ") || "OpenWeb", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "web", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "web", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/web", provider: "Web", durationMs: Date.now() - start, ok: false, error: err.message });
@@ -4320,9 +5505,9 @@ function createApp() {
     const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchImages(q, page);
+      const data = await searchImages(q, page, lang);
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/images", provider: data.providers.join(", ") || "Wikimedia", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "images", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "images", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/images", provider: "Images", durationMs: Date.now() - start, ok: false, error: err.message });
@@ -4336,9 +5521,9 @@ function createApp() {
     const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchVideos(q, page);
+      const data = await searchVideos(q, page, lang);
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/videos", provider: data.providers.join(", ") || "Internet Archive", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "videos", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "videos", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/videos", provider: "Videos", durationMs: Date.now() - start, ok: false, error: err.message });
@@ -4352,9 +5537,9 @@ function createApp() {
     const country = typeof req.query.country === "string" ? req.query.country.slice(0, 40) : void 0;
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchNews({ query: q, topic, country });
+      const data = await searchNews({ query: q, topic, country, language: lang });
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/news", provider: data.providers.join(", ") || "GDELT", durationMs: Date.now() - start, ok: true });
-      if (q) await maybeLogSearch(req, q, "news", lang, data.providers[0]);
+      if (q) void maybeLogSearch(req, q, "news", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/news", provider: "News", durationMs: Date.now() - start, ok: false, error: err.message });
@@ -4368,9 +5553,9 @@ function createApp() {
     const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchAcademic(q, page);
+      const data = await searchAcademic(q, page, lang);
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/academic", provider: data.providers.join(", ") || "OpenAlex", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "academic", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "academic", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/academic", provider: "Academic", durationMs: Date.now() - start, ok: false, error: err.message });
@@ -4384,9 +5569,9 @@ function createApp() {
     const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchBooksAndPdf(q, "books", page);
+      const data = await searchBooksAndPdf(q, "books", page, lang);
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/books", provider: data.providers.join(", ") || "Open Library", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "books", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "books", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/books", provider: "Books", durationMs: Date.now() - start, ok: false, error: err.message });
@@ -4400,9 +5585,9 @@ function createApp() {
     const page = Math.max(1, Math.min(5, Number(req.query.page ?? 1) || 1));
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchBooksAndPdf(q, "pdf", page);
+      const data = await searchBooksAndPdf(q, "pdf", page, lang);
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/pdf", provider: data.providers.join(", ") || "arXiv", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "pdf", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "pdf", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/pdf", provider: "PDF", durationMs: Date.now() - start, ok: false, error: err.message });
@@ -4415,9 +5600,9 @@ function createApp() {
     if (!q) return res.status(400).json({ error: "Location query is required." });
     const lang = typeof req.query.lang === "string" ? req.query.lang : "en";
     try {
-      const data = await searchMaps(q);
+      const data = await searchMaps(q, lang);
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/maps", provider: "Nominatim", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "maps", lang, "OpenStreetMap Nominatim");
+      void maybeLogSearch(req, q, "maps", lang, "OpenStreetMap Nominatim");
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/maps", provider: "Nominatim", durationMs: Date.now() - start, ok: false, error: err.message });
@@ -4432,7 +5617,7 @@ function createApp() {
     try {
       const data = await searchShopping(q, lang);
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/shopping", provider: data.providers.join(", ") || "Shopping", durationMs: Date.now() - start, ok: true });
-      await maybeLogSearch(req, q, "shopping", lang, data.providers[0]);
+      void maybeLogSearch(req, q, "shopping", lang, data.providers[0]);
       res.json(data);
     } catch (err) {
       recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/search/shopping", provider: "Shopping", durationMs: Date.now() - start, ok: false, error: err.message });
@@ -4476,24 +5661,27 @@ function createApp() {
         ok: true
       });
       let savedConversationId = parsed.data.conversationId;
-      const user = await resolveUserFromToken(req.headers.authorization);
-      if (user && user.id !== "admin-console") {
-        await addSearchHistory(user.id, {
-          query: parsed.data.query.slice(0, 300),
-          category: "ai",
-          language: parsed.data.language,
-          provider: `${result.providerLabel}:${result.model}`
-        });
-        savedConversationId = await saveAiConversation(user.id, {
-          conversationId: parsed.data.conversationId,
-          title: parsed.data.query.slice(0, 120),
-          mode: parsed.data.mode,
-          language: parsed.data.language,
-          userMessage: parsed.data.query,
-          assistantMessage: result.answer,
-          citations: result.citations,
-          modelName: result.model
-        });
+      if (req.headers.authorization?.startsWith("Bearer ")) {
+        const user = await resolveUserFromToken(req.headers.authorization);
+        if (user && user.id !== "admin-console") {
+          void addSearchHistory(user.id, {
+            query: parsed.data.query.slice(0, 300),
+            category: "ai",
+            language: parsed.data.language,
+            provider: `${result.providerLabel}:${result.model}`
+          }).catch(() => {
+          });
+          savedConversationId = await saveAiConversation(user.id, {
+            conversationId: parsed.data.conversationId,
+            title: parsed.data.query.slice(0, 120),
+            mode: parsed.data.mode,
+            language: parsed.data.language,
+            userMessage: parsed.data.query,
+            assistantMessage: result.answer,
+            citations: result.citations,
+            modelName: result.model
+          });
+        }
       }
       res.json({ ...result, conversationId: savedConversationId });
     } catch (err) {
@@ -4523,12 +5711,23 @@ function createApp() {
     }
     try {
       const result = await runVisionSearch(parsed.data);
-      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs: Date.now() - start, ok: true });
+      const durationMs = Date.now() - start;
+      logAiDiagnostic({
+        provider: "gemini",
+        model: GEMINI_MODEL,
+        requestSource: "vision_search",
+        httpStatus: 200,
+        classification: "ok",
+        durationMs,
+        ok: true
+      });
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs, ok: true });
       res.json(result);
     } catch (err) {
-      const mapped = handleGeminiError(err);
-      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs: Date.now() - start, ok: false, error: mapped.message });
-      res.status(mapped.status).json({ error: mapped.message });
+      const durationMs = Date.now() - start;
+      const mapped = handleGeminiError(err, "vision_search", durationMs);
+      recordTelemetry({ timestamp: (/* @__PURE__ */ new Date()).toISOString(), route: "/api/ai/vision", provider: "Gemini Vision", durationMs, ok: false, error: mapped.message });
+      res.status(mapped.status).json({ error: mapped.message, classification: mapped.classification });
     }
   });
   app2.get("/api/pdf/proxy", rateLimit(30, 6e4), async (req, res) => {
