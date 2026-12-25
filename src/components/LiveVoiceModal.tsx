@@ -115,6 +115,7 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
   const connectedRef = useRef(false);
   const nextStartTimeRef = useRef(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const setupTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -156,6 +157,10 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
 
   const cleanupSession = () => {
     connectedRef.current = false;
+    if (setupTimeoutRef.current) {
+      clearTimeout(setupTimeoutRef.current);
+      setupTimeoutRef.current = null;
+    }
     stopPlaybackQueue();
 
     if (processorRef.current) {
@@ -195,13 +200,6 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
     if (wsRef.current) {
       const ws = wsRef.current;
       wsRef.current = null;
-      if (ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(JSON.stringify({ type: "stop" }));
-        } catch {
-          // Ignore
-        }
-      }
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close(1000, "closed_by_user");
       }
@@ -280,9 +278,16 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
           autoGainControl: true,
         },
       });
-    } catch {
+    } catch (err) {
+      const errName = (err as { name?: string })?.name || "";
       setStatus("error");
-      setErrorMsg("Microphone permission was denied. Please allow microphone access to start a live voice conversation.");
+      if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
+        setErrorMsg("No microphone was detected on this device. Connect a microphone and try again.");
+      } else if (errName === "NotReadableError" || errName === "TrackStartError") {
+        setErrorMsg("Your microphone is currently busy in another app or tab. Close it and try again.");
+      } else {
+        setErrorMsg("Microphone permission was denied. Please allow microphone access to start a live voice conversation.");
+      }
       return;
     }
 
@@ -325,7 +330,16 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
       wsRef.current = ws;
 
       let opened = false;
+      setupTimeoutRef.current = setTimeout(() => {
+        if (!opened && wsRef.current === ws) {
+          setErrorMsg("Live Voice handshake timed out before the session became ready. Please check your connection and try again.");
+          setStatus("error");
+          cleanupSession();
+        }
+      }, 12_000);
+
       ws.onopen = () => {
+        if (wsRef.current !== ws) return;
         ws.send(
           JSON.stringify({
             setup: {
@@ -336,6 +350,7 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
       };
 
       ws.onmessage = async (event) => {
+        if (wsRef.current !== ws) return;
         try {
           const rawText =
             typeof event.data === "string"
@@ -358,6 +373,10 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
           };
 
           if (msg.setupComplete) {
+            if (setupTimeoutRef.current) {
+              clearTimeout(setupTimeoutRef.current);
+              setupTimeoutRef.current = null;
+            }
             opened = true;
             connectedRef.current = true;
             setStatus("connected");
@@ -394,6 +413,7 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
       };
 
       ws.onerror = () => {
+        if (wsRef.current !== ws) return;
         setErrorMsg(
           opened
             ? "Voice connection was interrupted. Tap Start Voice Conversation to reconnect."
@@ -404,6 +424,7 @@ export function LiveVoiceModal({ language, onClose }: LiveVoiceModalProps) {
       };
 
       ws.onclose = (ev) => {
+        if (wsRef.current !== ws) return;
         if (connectedRef.current) {
           setStatus("idle");
           cleanupSession();

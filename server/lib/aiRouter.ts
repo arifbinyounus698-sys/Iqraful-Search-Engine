@@ -286,7 +286,7 @@ export function getAiProvidersHealth() {
     allConfiguredBlocked,
     retrievalSupport: {
       tavilyConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
-      serpapiConfigured: Boolean(process.env.SERPAPI_KEY?.trim()),
+      serpapiConfigured: Boolean(getSerpApiKey()),
       openWebRetrievalActive: true,
     },
     providers,
@@ -306,6 +306,10 @@ export function isAnyAiProviderConfigured(): boolean {
 // Fast Evidence Retrieval (Tavily -> Open Wikipedia/DDG) for non-Gemini LLMs
 // Never substitutes for an LLM; only supplies real numbered web evidence.
 // ---------------------------------------------------------------------------
+function getSerpApiKey(): string | undefined {
+  return process.env.SERPAPI_KEY?.trim() || process.env.SERPAPI_API_KEY?.trim() || undefined;
+}
+
 interface EvidenceItem {
   title: string;
   url: string;
@@ -388,11 +392,42 @@ async function retrieveWebEvidence(query: string, language: string, maxMs = 3500
         return { items, sourceLabel: "Tavily Web Retrieval" };
       }
     } catch {
+      // Fall through to SerpApi / free open retrieval
+    }
+  }
+
+  // 2. SerpApi Google Organic Retrieval (if configured)
+  const serpKey = getSerpApiKey();
+  if (serpKey) {
+    try {
+      const hl = ["en", "bn", "ar", "hi", "ur"].includes(plan.detectedLanguage) ? plan.detectedLanguage : "en";
+      const { data } = await fetchJsonWithAbort<{
+        organic_results?: Array<{ title?: string; link?: string; snippet?: string }>;
+      }>(
+        `https://serpapi.com/search.json?engine=google&q=${encodeURIComponent(trimmed)}&hl=${hl}&num=6&api_key=${encodeURIComponent(serpKey)}`,
+        { headers: { Accept: "application/json" } },
+        maxMs
+      );
+      const items: EvidenceItem[] = [];
+      for (const r of data.organic_results ?? []) {
+        if (r.title && r.link && isSafeHttpUrl(r.link)) {
+          items.push({
+            title: r.title.trim(),
+            url: r.link.trim(),
+            domain: domainOf(r.link),
+            snippet: (r.snippet ?? "").replace(/\s+/g, " ").trim().slice(0, 420),
+          });
+        }
+      }
+      if (items.length > 0) {
+        return { items, sourceLabel: "SerpApi Web Retrieval" };
+      }
+    } catch {
       // Fall through to free open retrieval
     }
   }
 
-  // 2. Free Open Web Retrieval (Native-language Wikipedia first + supplementary English sources when helpful)
+  // 3. Free Open Web Retrieval (Native-language Wikipedia first + supplementary English sources when helpful)
   const wikiLang = plan.detectedLanguage;
   const nativeSearchTerm = plan.nativeKeywords || trimmed;
   const items: EvidenceItem[] = [];

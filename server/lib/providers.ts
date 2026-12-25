@@ -102,6 +102,10 @@ function domainOf(urlStr: string): string {
 // ---------------------------------------------------------------------------
 // Provider Configuration Status (never exposes secret values)
 // ---------------------------------------------------------------------------
+function getSerpApiKey(): string | undefined {
+  return process.env.SERPAPI_KEY?.trim() || process.env.SERPAPI_API_KEY?.trim() || undefined;
+}
+
 export function getProvidersStatus() {
   return {
     gemini: { configured: isGeminiConfigured(), envVar: "GEMINI_API_KEY", role: "Primary AI Search, Grounding, Vision & Live Voice" },
@@ -112,7 +116,7 @@ export function getProvidersStatus() {
     unsplash: { configured: Boolean(process.env.UNSPLASH_ACCESS_KEY?.trim()), envVar: "UNSPLASH_ACCESS_KEY", role: "Image Search Upgrade" },
     pixabay: { configured: Boolean(process.env.PIXABAY_API_KEY?.trim()), envVar: "PIXABAY_API_KEY", role: "Image Search Upgrade" },
     youtube: { configured: Boolean(process.env.YOUTUBE_API_KEY?.trim()), envVar: "YOUTUBE_API_KEY", role: "YouTube Data API v3" },
-    serpapi: { configured: Boolean(process.env.SERPAPI_KEY?.trim()), envVar: "SERPAPI_KEY", role: "Shopping Merchant Feed" },
+    serpapi: { configured: Boolean(getSerpApiKey()), envVar: "SERPAPI_KEY", role: "Shopping Merchant Feed & Web Evidence Fallback" },
     openApisActive: [
       "DuckDuckGo Instant Answer",
       "Wikipedia OpenSearch",
@@ -975,7 +979,9 @@ export async function searchAcademic(query: string, page = 1, language = "en") {
         abstract_inverted_index?: Record<string, number[]>;
       }>;
     }>(
-      `https://api.openalex.org/works?search=${encodeURIComponent(academicQuery)}&page=${page}&per-page=12&mailto=contact@iqraful.search`
+      `https://api.openalex.org/works?search=${encodeURIComponent(academicQuery)}&page=${page}&per-page=12&mailto=contact@iqraful.search`,
+      {},
+      4500
     )
       .then((data) => {
         for (const w of data.results ?? []) {
@@ -1015,7 +1021,9 @@ export async function searchAcademic(query: string, page = 1, language = "en") {
         }>;
       };
     }>(
-      `https://api.crossref.org/works?query=${encodeURIComponent(academicQuery)}&rows=8&offset=${(page - 1) * 8}&mailto=contact@iqraful.search`
+      `https://api.crossref.org/works?query=${encodeURIComponent(academicQuery)}&rows=8&offset=${(page - 1) * 8}&mailto=contact@iqraful.search`,
+      {},
+      4500
     )
       .then((data) => {
         for (const item of data.message?.items ?? []) {
@@ -1111,60 +1119,45 @@ export async function searchBooksAndPdf(query: string, mode: "books" | "pdf", pa
     results.push(item);
   };
 
-  if (mode === "books") {
-    const queryOpenLibrary = async (term: string, extraParam = "") => {
-      try {
-        const ol = await fetchJsonWithTimeout<{
-          docs?: Array<{
-            title?: string;
-            key?: string;
-            author_name?: string[];
-            first_publish_year?: number;
-            isbn?: string[];
-            cover_i?: number;
-            subject?: string[];
-          }>;
-        }>(`https://openlibrary.org/search.json?q=${encodeURIComponent(term)}${extraParam}&page=${page}&limit=12`);
+  const queryOpenLibrary = async (term: string, extraParam = "") => {
+    try {
+      const ol = await fetchJsonWithTimeout<{
+        docs?: Array<{
+          title?: string;
+          key?: string;
+          author_name?: string[];
+          first_publish_year?: number;
+          isbn?: string[];
+          cover_i?: number;
+          subject?: string[];
+        }>;
+      }>(`https://openlibrary.org/search.json?q=${encodeURIComponent(term)}${extraParam}&page=${page}&limit=12`, {}, 4500);
 
-        for (const d of ol.docs ?? []) {
-          if (!d.title || !d.key) continue;
-          pushBook({
-            title: d.title,
-            url: `https://openlibrary.org${d.key}`,
-            authors: (d.author_name ?? []).slice(0, 4),
-            year: d.first_publish_year ? String(d.first_publish_year) : undefined,
-            isbn: d.isbn?.[0],
-            coverUrl: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-M.jpg` : undefined,
-            format: "book",
-            description: d.subject?.slice(0, 4).join(" · ") || "Cataloged in Open Library.",
-            provider: "Open Library",
-          });
-        }
-        if ((ol.docs ?? []).length > 0 && !providers.includes("Open Library")) providers.push("Open Library");
-      } catch {
-        // Fallback
+      for (const d of ol.docs ?? []) {
+        if (!d.title || !d.key) continue;
+        pushBook({
+          title: d.title,
+          url: `https://openlibrary.org${d.key}`,
+          authors: (d.author_name ?? []).slice(0, 4),
+          year: d.first_publish_year ? String(d.first_publish_year) : undefined,
+          isbn: d.isbn?.[0],
+          coverUrl: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-M.jpg` : undefined,
+          format: "book",
+          description: d.subject?.slice(0, 4).join(" · ") || "Cataloged in Open Library.",
+          provider: "Open Library",
+        });
       }
-    };
-
-    if (plan.detectedLanguage === "bn") {
-      // Search Bengali-language Open Library books directly first
-      const olBnTerm = nativeTerm === "বই" ? "bengali" : nativeTerm;
-      await Promise.all([
-        queryOpenLibrary(olBnTerm, nativeTerm === "বই" ? "&language=ben" : ""),
-        plan.supplementaryEnQuery && plan.supplementaryEnQuery !== "books"
-          ? queryOpenLibrary(plan.supplementaryEnQuery)
-          : queryOpenLibrary("language:ben"),
-      ]);
-    } else {
-      await queryOpenLibrary(originalQuery);
+      if ((ol.docs ?? []).length > 0 && !providers.includes("Open Library")) providers.push("Open Library");
+    } catch {
+      // Fallback
     }
-  }
+  };
 
-  // arXiv open-access PDFs
-  if (mode === "pdf" || results.length < 6) {
+  const runArxivSearch = async () => {
     try {
       const xml = await fetchTextWithTimeout(
-        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(globalTerm)}&start=${(page - 1) * 10}&max_results=10`
+        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(globalTerm)}&start=${(page - 1) * 10}&max_results=10`,
+        4500
       );
       const entries = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) ?? [];
       for (const entry of entries) {
@@ -1192,7 +1185,7 @@ export async function searchBooksAndPdf(query: string, mode: "books" | "pdf", pa
     } catch {
       // Silent
     }
-  }
+  };
 
   // Internet Archive Texts/PDFs (include native Bengali search first when applicable)
   const runArchiveTextSearch = async (term: string) => {
@@ -1208,7 +1201,9 @@ export async function searchBooksAndPdf(query: string, mode: "books" | "pdf", pa
           }>;
         };
       }>(
-        `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${term}) AND mediatype:texts AND format:PDF`)}&fl[]=identifier,title,creator,year,description&rows=10&page=${page}&output=json`
+        `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`(${term}) AND mediatype:texts AND format:PDF`)}&fl[]=identifier,title,creator,year,description&rows=10&page=${page}&output=json`,
+        {},
+        4500
       );
       const docs = ia.response?.docs ?? [];
       for (const d of docs) {
@@ -1231,14 +1226,34 @@ export async function searchBooksAndPdf(query: string, mode: "books" | "pdf", pa
     }
   };
 
+  const parallelTasks: Array<Promise<void>> = [];
+
+  if (mode === "books") {
+    if (plan.detectedLanguage === "bn") {
+      const olBnTerm = nativeTerm === "বই" ? "bengali" : nativeTerm;
+      parallelTasks.push(queryOpenLibrary(olBnTerm, nativeTerm === "বই" ? "&language=ben" : ""));
+      parallelTasks.push(
+        plan.supplementaryEnQuery && plan.supplementaryEnQuery !== "books"
+          ? queryOpenLibrary(plan.supplementaryEnQuery)
+          : queryOpenLibrary("language:ben")
+      );
+    } else {
+      parallelTasks.push(queryOpenLibrary(originalQuery));
+    }
+  }
+
+  // Run arXiv and Internet Archive concurrently so a slow Open Library response never stalls results
+  parallelTasks.push(runArxivSearch());
   if (plan.detectedLanguage === "bn") {
-    await runArchiveTextSearch(nativeTerm === "বই" ? "language:ben" : nativeTerm);
-    if (results.length < 8 && plan.supplementaryEnQuery && plan.supplementaryEnQuery !== "books") {
-      await runArchiveTextSearch(plan.supplementaryEnQuery);
+    parallelTasks.push(runArchiveTextSearch(nativeTerm === "বই" ? "language:ben" : nativeTerm));
+    if (plan.supplementaryEnQuery && plan.supplementaryEnQuery !== "books") {
+      parallelTasks.push(runArchiveTextSearch(plan.supplementaryEnQuery));
     }
   } else {
-    await runArchiveTextSearch(originalQuery);
+    parallelTasks.push(runArchiveTextSearch(originalQuery));
   }
+
+  await Promise.all(parallelTasks);
 
   return { query: originalQuery, detectedLanguage: plan.detectedLanguage, mode, page, providers, results };
 }
@@ -1314,7 +1329,7 @@ export async function searchShopping(query: string, language = "en", includeAi =
   const providers: string[] = [];
   let summary = "";
 
-  const serpKey = process.env.SERPAPI_KEY?.trim();
+  const serpKey = getSerpApiKey();
   if (serpKey) {
     try {
       const data = await fetchJsonWithTimeout<{

@@ -6,5 +6,18 @@ interface MarkdownContentProps {
 }
 
 export function MarkdownContent({ children }: MarkdownContentProps) {
-  return <ReactMarkdown remarkPlugins={[remarkGfm]}>{children}</ReactMarkdown>;
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      components={{
+        a: ({ href, children: linkChildren }) => (
+          <a href={href} target="_blank" rel="noopener noreferrer">
+            {linkChildren}
+          </a>
+        ),
+      }}
+    >
+      {children}
+    </ReactMarkdown>
+  );
 }
