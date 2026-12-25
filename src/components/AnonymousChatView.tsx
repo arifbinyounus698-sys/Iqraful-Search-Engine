@@ -539,6 +539,8 @@ function formatTime(iso: string): string {
 
 export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewProps) {
   const copy = CHAT_COPY[language] ?? CHAT_COPY.en;
+  const copyRef = useRef(copy);
+  copyRef.current = copy;
 
   // Ephemeral session identity strictly in React memory (NEVER localStorage / sessionStorage)
   const sessionTokenRef = useRef<string | null>(null);
@@ -594,28 +596,67 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
     }
   }, []);
 
-  const chatFetch = useCallback(async <T,>(path: string, init?: RequestInit): Promise<T> => {
+  const chatFetch = useCallback(async <T,>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> => {
+    const { timeoutMs, signal: externalSignal, ...fetchInit } = init ?? {};
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
-      ...((init?.headers as Record<string, string>) ?? {}),
+      ...((fetchInit.headers as Record<string, string>) ?? {}),
     };
     if (sessionTokenRef.current) {
       headers.Authorization = `Bearer ${sessionTokenRef.current}`;
     }
-    const res = await fetch(path, { ...init, headers });
-    const json = (await res.json().catch(() => ({}))) as T & { error?: string; warning?: string; roomEnded?: boolean };
-    if (!res.ok) {
-      const err = new Error(json.error || json.warning || `Request failed (${res.status})`) as Error & {
-        status?: number;
-        warning?: string;
-        roomEnded?: boolean;
-      };
-      err.status = res.status;
-      err.warning = json.warning;
-      err.roomEnded = json.roomEnded;
-      throw err;
+
+    const resolvedTimeoutMs =
+      typeof timeoutMs === "number" && timeoutMs > 0
+        ? timeoutMs
+        : path.startsWith("/api/chat/ai/activate") || path.startsWith("/api/chat/ai/message")
+          ? 22_000
+          : 12_000;
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, resolvedTimeoutMs);
+
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        clearTimeout(timer);
+        throw new DOMException("Aborted", "AbortError");
+      }
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
-    return json;
+
+    try {
+      const res = await fetch(path, { ...fetchInit, headers, signal: controller.signal });
+      const json = (await res.json().catch(() => ({}))) as T & { error?: string; warning?: string; roomEnded?: boolean };
+      if (!res.ok) {
+        const err = new Error(json.error || json.warning || `Request failed (${res.status})`) as Error & {
+          status?: number;
+          warning?: string;
+          roomEnded?: boolean;
+        };
+        err.status = res.status;
+        err.warning = json.warning;
+        err.roomEnded = json.roomEnded;
+        throw err;
+      }
+      return json;
+    } catch (err) {
+      if (timedOut) {
+        const timeoutErr = new Error("Connection timed out. Please try again.");
+        timeoutErr.name = "TimeoutError";
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
   }, []);
 
   const appendMessageUnique = useCallback((msg: ChatMessageItem) => {
@@ -636,6 +677,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
 
   const teardownAllChannels = useCallback(() => {
     teardownRoomChannel();
+    inboxChannelNameRef.current = null;
     if (inboxChannelRef.current && supabaseRef.current) {
       void supabaseRef.current.removeChannel(inboxChannelRef.current);
       inboxChannelRef.current = null;
@@ -754,7 +796,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
       const sysMsg: ChatMessageItem = {
         id: `sys-match-${payload.channelName || createUuid()}`,
         sender: "system",
-        content: copy.matchedBanner,
+        content: copyRef.current.matchedBanner,
         createdAt: new Date().toISOString(),
       };
       if (Array.isArray(payload.messages) && payload.messages.length > 0) {
@@ -774,7 +816,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
         subscribeToRoom(payload.channelName, payload.senderTag || "");
       }
     },
-    [copy.matchedBanner, endAiSessionSilently, subscribeToRoom]
+    [endAiSessionSilently, subscribeToRoom]
   );
 
   const applyAiMatchedState = useCallback(
@@ -794,7 +836,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
       const sysMsg: ChatMessageItem = {
         id: `sys-ai-${res.roomId || createUuid()}`,
         sender: "system",
-        content: copy.aiMatchedBanner,
+        content: copyRef.current.aiMatchedBanner,
         createdAt: new Date().toISOString(),
         partnerType: "ai",
       };
@@ -804,7 +846,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
       }
       setMessages(initial);
     },
-    [copy.aiMatchedBanner, teardownRoomChannel]
+    [teardownRoomChannel]
   );
 
   const subscribeToInbox = useCallback(
@@ -917,7 +959,12 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
       active = false;
       window.removeEventListener("pagehide", onPageHide);
       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+      cancelInFlightAi();
       teardownAllChannels();
+      if (supabaseRef.current) {
+        void supabaseRef.current.removeAllChannels();
+        supabaseRef.current = null;
+      }
       if (sessionTokenRef.current && typeof navigator.sendBeacon === "function") {
         navigator.sendBeacon(
           "/api/chat/leave",
@@ -925,7 +972,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
         );
       }
     };
-  }, [chatFetch, ensureSession, showBanner, teardownAllChannels]);
+  }, [cancelInFlightAi, chatFetch, ensureSession, showBanner, teardownAllChannels]);
 
   // Heartbeat every 20s to keep session alive, refresh live counts & recover dropped events (paused while tab is hidden)
   useEffect(() => {
@@ -946,14 +993,14 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
             senderTag: res.senderTag,
             messages: res.messages,
           });
-        } else if (phase === "matched" && res.status !== "matched") {
+        } else if (phase === "matched" && partner?.partnerType !== "ai" && res.status !== "matched") {
           teardownRoomChannel();
           setPartnerTyping(false);
           setPartnerReconnecting(false);
           setMessages([]);
           setEndedReason("left");
           setPhase("ended");
-        } else if (phase === "matched" && res.messages?.length) {
+        } else if (phase === "matched" && partner?.partnerType !== "ai" && res.messages?.length) {
           for (const m of res.messages) appendMessageUnique(m);
         }
       } catch {
@@ -974,7 +1021,7 @@ export function AnonymousChatView({ language, onBackHome }: AnonymousChatViewPro
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [appendMessageUnique, applyMatchedState, chatFetch, phase, teardownRoomChannel]);
+  }, [appendMessageUnique, applyMatchedState, chatFetch, partner?.partnerType, phase, teardownRoomChannel]);
 
   // Browser online/offline reconnect handling
   useEffect(() => {

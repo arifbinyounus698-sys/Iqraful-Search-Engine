@@ -236,6 +236,12 @@ export function PdfViewerModal({
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 20_000);
     const loadRemote = async () => {
       if (!isSafeHttpUrlClient(targetUrl)) {
         setPdfError("This entry does not contain a valid public PDF link. You can upload a local PDF to read and summarize it.");
@@ -245,7 +251,9 @@ export function PdfViewerModal({
       setPdfError(null);
       setLocalFileName(null);
       try {
-        const res = await fetch(`/api/pdf/proxy?url=${encodeURIComponent(targetUrl)}`);
+        const res = await fetch(`/api/pdf/proxy?url=${encodeURIComponent(targetUrl)}`, {
+          signal: controller.signal,
+        });
         if (!res.ok) {
           let errMsg = "Unable to load PDF preview from this source.";
           try {
@@ -265,15 +273,22 @@ export function PdfViewerModal({
         await loadPdfFromBytes(bytes, resolved && isSafeHttpUrlClient(resolved) ? resolved : targetUrl);
       } catch {
         if (!cancelled) {
-          setPdfError("Network error while loading this PDF. Open the original link or upload a local PDF copy.");
+          setPdfError(
+            timedOut
+              ? "PDF loading timed out. Open the original link or upload a local PDF copy."
+              : "Network error while loading this PDF. Open the original link or upload a local PDF copy."
+          );
         }
       } finally {
+        clearTimeout(timer);
         if (!cancelled) setLoadingPdf(false);
       }
     };
     void loadRemote();
     return () => {
       cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetUrl]);

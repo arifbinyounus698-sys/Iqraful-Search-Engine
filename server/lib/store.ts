@@ -104,6 +104,26 @@ export function isSupabaseConfigured(): boolean {
   );
 }
 
+const SUPABASE_FETCH_TIMEOUT_MS = 10_000;
+
+function timedSupabaseFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SUPABASE_FETCH_TIMEOUT_MS);
+  const external = init?.signal;
+  const onExternal = () => controller.abort();
+  if (external) {
+    if (external.aborted) {
+      clearTimeout(timer);
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
+    external.addEventListener("abort", onExternal, { once: true });
+  }
+  return fetch(input, { ...init, signal: controller.signal }).finally(() => {
+    clearTimeout(timer);
+    if (external) external.removeEventListener("abort", onExternal);
+  });
+}
+
 let supabaseAdminClient: SupabaseClient | null = null;
 let supabaseAnonClient: SupabaseClient | null = null;
 
@@ -114,7 +134,10 @@ export async function getSupabaseAdmin(): Promise<SupabaseClient | null> {
     supabaseAdminClient = createClient(
       process.env.SUPABASE_URL!.trim(),
       process.env.SUPABASE_SERVICE_ROLE_KEY!.trim(),
-      { auth: { persistSession: false, autoRefreshToken: false } }
+      {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { fetch: timedSupabaseFetch },
+      }
     );
   }
   return supabaseAdminClient;
@@ -127,7 +150,10 @@ export async function getSupabaseAnon(): Promise<SupabaseClient | null> {
     supabaseAnonClient = createClient(
       process.env.SUPABASE_URL!.trim(),
       process.env.SUPABASE_ANON_KEY!.trim(),
-      { auth: { persistSession: false, autoRefreshToken: false } }
+      {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { fetch: timedSupabaseFetch },
+      }
     );
   }
   return supabaseAnonClient;
