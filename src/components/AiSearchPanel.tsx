@@ -252,7 +252,7 @@ export function AiSearchPanel({
 
       {/* Empty Welcome State */}
       {messages.length === 0 && !loading && (
-        <div className="iq-card rounded-2xl overflow-hidden">
+        <div className="iq-card iq-fade-in rounded-2xl overflow-hidden">
           <div className="iq-assistant-header px-5 py-3 text-white flex items-center gap-2">
             <Sparkles className="h-4.5 w-4.5 text-amber-300" />
             <h3 className="font-display text-base font-bold">Ask Iqraful AI Anything</h3>
@@ -277,7 +277,7 @@ export function AiSearchPanel({
       {/* Conversation Thread */}
       <div className="space-y-4">
         {messages.map((msg, idx) => (
-          <div key={idx} className="iq-card rounded-2xl overflow-hidden">
+          <div key={idx} className="iq-card iq-result-card rounded-2xl overflow-hidden">
             {msg.role === "assistant" && (
               <div className="iq-assistant-header flex items-center justify-between px-5 py-2 text-xs font-bold text-white">
                 <span className="flex items-center gap-1.5">
@@ -310,9 +310,9 @@ export function AiSearchPanel({
                       <h4 className="text-xs font-bold text-[#0c2b8f] dark:text-cyan-300">
                         Sources & Citations ({msg.citations.length})
                       </h4>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      <div className="iq-stagger grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                         {msg.citations.map((c, cIdx) => (
-                          <div key={c.url} className="iq-tile flex items-start justify-between gap-2 rounded-xl p-3">
+                          <div key={c.url} className="iq-tile flex items-start justify-between gap-2 rounded-xl p-3 transition-all duration-200">
                             <a
                               href={c.url}
                               target="_blank"

@@ -426,20 +426,20 @@ export function ResultsView({
 
       {/* Loading & Error */}
       {category !== "ai" && loading && page === 1 && (
-        <div className="iq-card flex items-center gap-3 rounded-2xl p-6 text-sm font-medium text-[#0c2b8f] dark:text-slate-200">
+        <div className="iq-card iq-fade-in flex items-center gap-3 rounded-2xl p-6 text-sm font-medium text-[#0c2b8f] dark:text-slate-200">
           <Loader2 className="h-5 w-5 animate-spin text-blue-600 dark:text-cyan-400" />
           <span>Searching live global sources...</span>
         </div>
       )}
 
       {category !== "ai" && error && (
-        <div className="rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50/95 dark:bg-rose-950/50 p-5 text-sm font-medium text-rose-700 dark:text-rose-200">
+        <div className="iq-fade-in rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50/95 dark:bg-rose-950/50 p-5 text-sm font-medium text-rose-700 dark:text-rose-200">
           {error}
         </div>
       )}
 
       {category !== "ai" && category !== "news" && !query.trim() && !loading && (
-        <div className="iq-card rounded-2xl p-10 text-center space-y-2">
+        <div key={`empty-${category}`} className="iq-card iq-fade-in rounded-2xl p-10 text-center space-y-2">
           <h3 className="font-display text-xl font-extrabold text-[#0c2b8f] dark:text-white">
             Search {t.categories[category]}
           </h3>
@@ -451,10 +451,10 @@ export function ResultsView({
 
       {/* WEB RESULTS */}
       {category === "web" && !loading && query.trim() && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div key={`web-${query}`} className="iq-fade-in grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-8 space-y-4">
             {webOverview && (
-              <div className="iq-card rounded-2xl overflow-hidden">
+              <div className="iq-card iq-result-card rounded-2xl overflow-hidden">
                 <div className="iq-assistant-header flex items-center justify-between gap-2 px-4 py-2 text-white">
                   <span className="flex items-center gap-1.5 text-xs font-bold">
                     <Sparkles className="h-3.5 w-3.5 text-amber-300" />
@@ -473,11 +473,11 @@ export function ResultsView({
             )}
 
             {webResults.length === 0 ? (
-              <p className="iq-card rounded-2xl p-6 text-sm text-slate-600 dark:text-slate-300">No web results found for this query.</p>
+              <p className="iq-card iq-fade-in rounded-2xl p-6 text-sm text-slate-600 dark:text-slate-300">No web results found for this query.</p>
             ) : (
-              <div className="space-y-3.5">
+              <div className="iq-stagger space-y-3.5">
                 {webResults.map((r) => (
-                  <article key={r.url} className="iq-card rounded-2xl p-5 space-y-1.5 hover:-translate-y-0.5 transition-transform">
+                  <article key={r.url} className="iq-card rounded-2xl p-5 space-y-1.5 hover:-translate-y-0.5 transition-all duration-200">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
                         <span className="truncate font-semibold text-[#0e329f] dark:text-cyan-300">{r.domain}</span>
@@ -521,11 +521,11 @@ export function ResultsView({
 
           <aside className="lg:col-span-4 space-y-4">
             {relatedSearches.length > 0 && (
-              <div className="iq-card rounded-2xl overflow-hidden">
+              <div className="iq-card iq-result-card rounded-2xl overflow-hidden">
                 <div className="iq-features-header px-4 py-2.5 text-white">
                   <h3 className="font-display text-sm font-bold">Related Searches</h3>
                 </div>
-                <div className="p-3 space-y-1.5">
+                <div className="iq-stagger p-3 space-y-1.5">
                   {relatedSearches.map((rel) => (
                     <button
                       key={rel}
@@ -545,13 +545,13 @@ export function ResultsView({
 
       {/* IMAGE RESULTS */}
       {category === "images" && imageResults.length > 0 && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+        <div key={`images-${query}`} className="iq-fade-in iq-stagger grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
           {imageResults.map((img, i) => (
             <button
               key={`${img.sourceUrl}-${i}`}
               type="button"
               onClick={() => setPreviewImage(img)}
-              className="iq-card group overflow-hidden rounded-2xl text-start hover:-translate-y-0.5 transition-all"
+              className="iq-card group overflow-hidden rounded-2xl text-start hover:-translate-y-0.5 transition-all duration-200"
             >
               <div className="aspect-[4/3] w-full overflow-hidden bg-blue-100/60 dark:bg-slate-900">
                 <img
@@ -576,14 +576,14 @@ export function ResultsView({
 
       {/* VIDEO RESULTS */}
       {category === "videos" && videoResults.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+        <div key={`videos-${query}`} className="iq-fade-in iq-stagger grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {videoResults.map((vid) => (
             <a
               key={vid.url}
               href={vid.url}
               target="_blank"
               rel="noopener noreferrer"
-              className="iq-card group overflow-hidden rounded-2xl hover:-translate-y-0.5 transition-all flex flex-col"
+              className="iq-card group overflow-hidden rounded-2xl hover:-translate-y-0.5 transition-all duration-200 flex flex-col"
             >
               <div className="aspect-video bg-slate-900 overflow-hidden relative">
                 {vid.thumbUrl ? (
@@ -622,9 +622,9 @@ export function ResultsView({
 
       {/* NEWS RESULTS */}
       {category === "news" && newsResults.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+        <div key={`news-${newsTopic}-${query}`} className="iq-fade-in iq-stagger grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {newsResults.map((n) => (
-            <article key={n.url} className="iq-card rounded-2xl overflow-hidden flex flex-col">
+            <article key={n.url} className="iq-card rounded-2xl overflow-hidden flex flex-col hover:-translate-y-0.5 transition-all duration-200">
               {n.imageUrl && (
                 <div className="aspect-[16/9] bg-blue-100/60 dark:bg-slate-900 overflow-hidden">
                   <img
@@ -689,10 +689,10 @@ export function ResultsView({
 
       {/* MAPS RESULTS */}
       {category === "maps" && query.trim() && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-5 space-y-2.5 max-h-[460px] overflow-y-auto pe-1">
+        <div key={`maps-${query}`} className="iq-fade-in grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-5 iq-stagger space-y-2.5 max-h-[460px] overflow-y-auto pe-1">
             {mapResults.length === 0 && !loading ? (
-              <p className="iq-card rounded-2xl p-5 text-sm text-slate-600 dark:text-slate-300">No matching places found.</p>
+              <p className="iq-card iq-fade-in rounded-2xl p-5 text-sm text-slate-600 dark:text-slate-300">No matching places found.</p>
             ) : (
               mapResults.map((place) => (
                 <div
@@ -744,9 +744,9 @@ export function ResultsView({
 
       {/* ACADEMIC RESULTS */}
       {category === "academic" && academicResults.length > 0 && (
-        <div className="space-y-4">
+        <div key={`academic-${query}`} className="iq-fade-in iq-stagger space-y-4">
           {academicResults.map((paper, idx) => (
-            <article key={`${paper.url}-${idx}`} className="iq-card rounded-2xl p-5 space-y-2">
+            <article key={`${paper.url}-${idx}`} className="iq-card rounded-2xl p-5 space-y-2 hover:-translate-y-0.5 transition-all duration-200">
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <span className="font-semibold text-[#0e329f] dark:text-cyan-300">{paper.provider}</span>
                 {paper.year && (
@@ -844,9 +844,9 @@ export function ResultsView({
 
       {/* BOOKS & PDF RESULTS */}
       {(category === "books" || category === "pdf") && bookPdfResults.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div key={`${category}-${query}`} className="iq-fade-in iq-stagger grid grid-cols-1 md:grid-cols-2 gap-4">
           {bookPdfResults.map((item, idx) => (
-            <article key={`${item.url}-${idx}`} className="iq-card flex gap-4 rounded-2xl p-4 hover:-translate-y-0.5 transition-all">
+            <article key={`${item.url}-${idx}`} className="iq-card flex gap-4 rounded-2xl p-4 hover:-translate-y-0.5 transition-all duration-200">
               <div className="h-28 w-20 shrink-0 overflow-hidden rounded-xl bg-blue-100/80 dark:bg-slate-900 flex items-center justify-center">
                 {item.coverUrl ? (
                   <img src={item.coverUrl} alt={item.title} loading="lazy" referrerPolicy="no-referrer" className="h-full w-full object-cover" />
@@ -921,14 +921,14 @@ export function ResultsView({
 
       {/* SHOPPING RESULTS */}
       {category === "shopping" && query.trim() && !loading && (
-        <div className="space-y-5">
+        <div key={`shopping-${query}`} className="iq-fade-in space-y-5">
           {shoppingNeedsKey && (
-            <p className="iq-card rounded-2xl px-4 py-3 text-xs font-medium text-[#0c2b8f] dark:text-slate-200">
+            <p className="iq-card iq-result-card rounded-2xl px-4 py-3 text-xs font-medium text-[#0c2b8f] dark:text-slate-200">
               Live merchant feed prices require <span className="font-mono font-bold">SERPAPI_KEY</span>. Below are real verified retailer links discovered without inventing prices or ratings.
             </p>
           )}
           {shoppingSummary && (
-            <div className="iq-card rounded-2xl p-5">
+            <div className="iq-card iq-result-card rounded-2xl p-5">
               <div className="prose prose-sm dark:prose-invert max-w-none leading-relaxed">
                 <Suspense fallback={<div className="text-xs text-slate-500">Formatting summary...</div>}>
                   <MarkdownContent>{shoppingSummary}</MarkdownContent>
@@ -937,14 +937,14 @@ export function ResultsView({
             </div>
           )}
           {shoppingResults.length > 0 && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div className="iq-stagger grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {shoppingResults.map((p) => (
                 <a
                   key={p.url}
                   href={p.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="iq-card rounded-2xl p-4 hover:-translate-y-0.5 transition-all flex flex-col justify-between space-y-3"
+                  className="iq-card rounded-2xl p-4 hover:-translate-y-0.5 transition-all duration-200 flex flex-col justify-between space-y-3"
                 >
                   {p.imageUrl && (
                     <div className="aspect-[4/3] overflow-hidden rounded-xl bg-white">
@@ -1000,8 +1000,8 @@ export function ResultsView({
 
       {/* Image Preview Lightbox */}
       {previewImage && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm" role="dialog" aria-modal="true">
-          <div className="iq-card w-full max-w-4xl rounded-3xl overflow-hidden">
+        <div className="iq-fade-in fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm" role="dialog" aria-modal="true">
+          <div className="iq-card iq-result-card w-full max-w-4xl rounded-3xl overflow-hidden">
             <div className="iq-features-header flex items-start justify-between gap-4 px-5 py-3.5 text-white">
               <div className="min-w-0">
                 <h3 className="font-display text-base font-bold truncate">{previewImage.title}</h3>

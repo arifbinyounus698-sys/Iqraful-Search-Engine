@@ -255,6 +255,51 @@
   .iq-float {
     animation: iqFloat 6s ease-in-out infinite;
   }
+
+  @keyframes iqFadeIn {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes iqCardEnter {
+    from {
+      opacity: 0;
+      transform: translateY(14px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  .iq-fade-in {
+    animation: iqFadeIn 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .iq-result-card {
+    animation: iqCardEnter 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .iq-stagger > * {
+    animation: iqCardEnter 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .iq-stagger > *:nth-child(1) { animation-delay: 0ms; }
+  .iq-stagger > *:nth-child(2) { animation-delay: 45ms; }
+  .iq-stagger > *:nth-child(3) { animation-delay: 90ms; }
+  .iq-stagger > *:nth-child(4) { animation-delay: 135ms; }
+  .iq-stagger > *:nth-child(5) { animation-delay: 180ms; }
+  .iq-stagger > *:nth-child(6) { animation-delay: 225ms; }
+  .iq-stagger > *:nth-child(7) { animation-delay: 270ms; }
+  .iq-stagger > *:nth-child(8) { animation-delay: 315ms; }
+  .iq-stagger > *:nth-child(9) { animation-delay: 360ms; }
+  .iq-stagger > *:nth-child(n+10) { animation-delay: 405ms; }
 }
 
 .tabular-nums {

@@ -17,6 +17,7 @@ import {
 } from "./lib/gemini.ts";
 import {
   VisualSearchError,
+  getVisionProvidersHealth,
   runMultiProviderVisualSearch,
 } from "./lib/visualSearch.ts";
 import { LIVE_MODEL, LIVE_VOICES, mintLiveVoiceToken } from "./lib/liveToken.ts";
@@ -152,6 +153,7 @@ export function createApp() {
       geminiGenerationVerified: Boolean(geminiEntry?.generationVerified),
       geminiMessage: geminiEntry?.lastError || geminiHealth.message,
       ai: aiHealth,
+      vision: getVisionProvidersHealth(),
       providers: getProvidersStatus(),
     });
   });
@@ -541,6 +543,8 @@ export function createApp() {
           ? "Gemini Vision"
           : result.visionProvider === "groq"
           ? "Groq Vision"
+          : result.visionProvider === "openrouter"
+          ? "OpenRouter Vision"
           : null,
       ]
         .filter(Boolean)

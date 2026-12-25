@@ -24,10 +24,11 @@ interface VisualSearchResponse {
   visualMatches: VisualMatchItem[];
   relatedImages: VisualMatchItem[];
   suggestedQueries: string[];
-  visionProvider: "gemini" | "groq" | null;
+  visionProvider: "gemini" | "groq" | "openrouter" | null;
   visionModel: string | null;
   lensProvider: "serpapi_google_lens" | null;
   fallbackUsed: boolean;
+  warningCode?: "lens_unavailable" | "vision_unavailable" | "lens_image_too_large";
   warning?: string;
 }
 
@@ -56,6 +57,8 @@ interface VisualCopy {
   errCameraMissing: string;
   errInvalidType: string;
   errTooLarge: string;
+  errCorruptImage: string;
+  errHeicUnsupported: string;
   errGeneric: string;
   errQuota: string;
   closeLabel: string;
@@ -63,6 +66,9 @@ interface VisualCopy {
   fallbackBadge: string;
   analysisGemini: string;
   analysisGroq: string;
+  analysisOpenRouter: string;
+  retryAnalysisBtn: string;
+  preparingImage: string;
 }
 
 const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
@@ -70,8 +76,8 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     subtitle: "গ্যালারি বা ক্যামেরা থেকে ছবি দিয়ে একই ধরনের ছবি এবং AI বিশ্লেষণ খুঁজুন।",
     uploadTab: "ছবি আপলোড / গ্যালারি",
     cameraTab: "ক্যামেরা দিয়ে তুলুন",
-    selectTitle: "JPEG, PNG অথবা WebP ছবি নির্বাচন করুন",
-    selectHint: "সর্বোচ্চ আকার: ৩.৫ MB (বড় ছবি Reverse Search-এর জন্য স্বয়ংক্রিয়ভাবে ছোট করা হয়)",
+    selectTitle: "JPEG, PNG, WebP অথবা HEIC ছবি নির্বাচন করুন",
+    selectHint: "বড় ক্যামেরা ছবি ও HEIC স্বয়ংক্রিয়ভাবে সঠিক কোণে অপ্টিমাইজ করা হয়",
     privacyNote: "কোনো ছবি Iqraful বা Supabase-এ সংরক্ষণ করা হয় না। Reverse Visual Search-এর জন্য ছবিটি অস্থায়ীভাবে (সর্বোচ্চ ১০ মিনিট) SerpAPI Google Lens-এ পাঠানো হতে পারে।",
     enableCamera: "ক্যামেরা চালু করুন",
     capturePhoto: "ছবি তুলুন",
@@ -89,8 +95,10 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     errCameraUnsupported: "আপনার ব্রাউজার ক্যামেরা সমর্থন করে না। অনুগ্রহ করে গ্যালারি থেকে ছবি নির্বাচন করুন।",
     errCameraDenied: "ক্যামেরা ব্যবহারের অনুমতি পাওয়া যায়নি। অনুমতি দিয়ে আবার চেষ্টা করুন।",
     errCameraMissing: "এই ডিভাইসে কোনো ক্যামেরা পাওয়া যায়নি।",
-    errInvalidType: "অনুগ্রহ করে JPEG, PNG অথবা WebP ছবি নির্বাচন করুন।",
-    errTooLarge: "অনুগ্রহ করে ৩.৫ MB-এর চেয়ে ছোট ছবি নির্বাচন করুন।",
+    errInvalidType: "অনুগ্রহ করে JPEG, PNG, WebP অথবা HEIC ছবি নির্বাচন করুন।",
+    errTooLarge: "ছবিটির আকার অনেক বড় (সর্বোচ্চ ১৮ MB)। অনুগ্রহ করে ছোট ছবি নির্বাচন করুন।",
+    errCorruptImage: "ছবিটি পড়া যায়নি বা নষ্ট হয়ে গেছে। অনুগ্রহ করে অন্য ছবি নির্বাচন করুন।",
+    errHeicUnsupported: "এই ব্রাউজার HEIC/HEIF ছবি রূপান্তর করতে পারছে না। অনুগ্রহ করে JPEG বা PNG ছবি দিন।",
     errGeneric: "দুঃখিত, এই মুহূর্তে ছবির মিল বা বিশ্লেষণ পাওয়া যায়নি। অন্য ছবি দিয়ে চেষ্টা করুন।",
     errQuota: "এই মুহূর্তে AI ছবি বিশ্লেষণের সীমা সাময়িকভাবে পূর্ণ। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।",
     closeLabel: "বন্ধ করুন",
@@ -98,13 +106,16 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     fallbackBadge: "স্বয়ংক্রিয় বিকল্প চালু",
     analysisGemini: "Gemini Vision",
     analysisGroq: "Groq Vision",
+    analysisOpenRouter: "OpenRouter Vision",
+    retryAnalysisBtn: "আবার চেষ্টা করুন",
+    preparingImage: "ছবি প্রস্তুত করা হচ্ছে...",
   },
   en: {
     subtitle: "Upload from gallery or capture with your camera to find visually similar images and AI analysis.",
     uploadTab: "Upload / Gallery",
     cameraTab: "Camera Capture",
-    selectTitle: "Click to select a JPEG, PNG, or WebP image",
-    selectHint: "Maximum file size: 3.5 MB (automatically optimized for Reverse Visual Search)",
+    selectTitle: "Click to select a JPEG, PNG, WebP, or HEIC image",
+    selectHint: "Large camera photos & HEIC files are automatically oriented and optimized",
     privacyNote: "Images are never stored on Iqraful or Supabase. For Reverse Visual Search, the image may be sent temporarily (auto-expires after 10 min) to SerpAPI Google Lens.",
     enableCamera: "Enable Camera",
     capturePhoto: "Capture Photo",
@@ -122,8 +133,10 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     errCameraUnsupported: "Your browser does not support camera access. Please upload an image instead.",
     errCameraDenied: "Camera permission was denied. Please allow camera access and try again.",
     errCameraMissing: "No camera was detected on this device.",
-    errInvalidType: "Please choose a JPEG, PNG, or WebP image.",
-    errTooLarge: "Please choose an image smaller than 3.5 MB.",
+    errInvalidType: "Please choose a JPEG, PNG, WebP, or HEIC image.",
+    errTooLarge: "This file is too large (max 18 MB). Please choose a smaller photo.",
+    errCorruptImage: "This image could not be read or appears corrupted. Please choose another photo.",
+    errHeicUnsupported: "Your browser cannot decode HEIC/HEIF photos directly. Please upload a JPEG or PNG copy.",
     errGeneric: "Sorry, we could not find visual matches or analyze this image right now. Please try another photo.",
     errQuota: "Image analysis capacity is temporarily full. Please try again shortly.",
     closeLabel: "Close",
@@ -131,13 +144,16 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     fallbackBadge: "Fallback active",
     analysisGemini: "Gemini Vision",
     analysisGroq: "Groq Vision",
+    analysisOpenRouter: "OpenRouter Vision",
+    retryAnalysisBtn: "Retry Analysis",
+    preparingImage: "Preparing photo...",
   },
   ar: {
     subtitle: "ارفع صورة من المعرض أو التقط بالكاميرا للعثور على صور مشابهة وتحليل بالذكاء الاصطناعي.",
     uploadTab: "رفع / المعرض",
     cameraTab: "التقاط بالكاميرا",
-    selectTitle: "اختر صورة JPEG أو PNG أو WebP",
-    selectHint: "الحد الأقصى: 3.5 ميجابايت (تُضغط تلقائيًا للبحث العكسي بالصور)",
+    selectTitle: "اختر صورة JPEG أو PNG أو WebP أو HEIC",
+    selectHint: "تُصحح وتُضغط صور الكاميرا الكبيرة وملفات HEIC تلقائيًا",
     privacyNote: "لا يتم حفظ الصور في Iqraful أو Supabase. قد تُرسل الصورة مؤقتًا (تنتهي خلال 10 دقائق) إلى SerpAPI Google Lens للبحث العكسي.",
     enableCamera: "تفعيل الكاميرا",
     capturePhoto: "التقاط صورة",
@@ -155,8 +171,10 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     errCameraUnsupported: "متصفحك لا يدعم الكاميرا. يرجى رفع صورة من المعرض.",
     errCameraDenied: "تم رفض إذن الكاميرا. يرجى السماح بالوصول والمحاولة مرة أخرى.",
     errCameraMissing: "لم يتم العثور على كاميرا في هذا الجهاز.",
-    errInvalidType: "يرجى اختيار صورة بصيغة JPEG أو PNG أو WebP.",
-    errTooLarge: "يرجى اختيار صورة أصغر من 3.5 ميجابايت.",
+    errInvalidType: "يرجى اختيار صورة بصيغة JPEG أو PNG أو WebP أو HEIC.",
+    errTooLarge: "حجم الملف كبير جدًا (الحد الأقصى 18 ميجابايت).",
+    errCorruptImage: "تعذر قراءة الصورة أو يبدو أنها تالفة. يرجى اختيار صورة أخرى.",
+    errHeicUnsupported: "متصفحك لا يدعم تحويل صور HEIC/HEIF مباشرة. يرجى رفع نسخة JPEG أو PNG.",
     errGeneric: "عذرًا، تعذر العثور على صور مطابقة أو تحليل الصورة حاليًا.",
     errQuota: "تم بلوغ الحد المؤقت لتحليل الصور. يرجى المحاولة لاحقًا.",
     closeLabel: "إغلاق",
@@ -164,13 +182,16 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     fallbackBadge: "وضع بديل نشط",
     analysisGemini: "Gemini Vision",
     analysisGroq: "Groq Vision",
+    analysisOpenRouter: "OpenRouter Vision",
+    retryAnalysisBtn: "إعادة المحاولة",
+    preparingImage: "جاري تجهيز الصورة...",
   },
   hi: {
     subtitle: "गैलरी या कैमरे से फ़ोटो चुनकर मिलती-जुलती छवियाँ और AI विश्लेषण खोजें।",
     uploadTab: "अपलोड / गैलरी",
     cameraTab: "कैमरा कैप्चर",
-    selectTitle: "JPEG, PNG या WebP छवि चुनें",
-    selectHint: "अधिकतम आकार: 3.5 MB (रिवर्स विज़ुअल सर्च के लिए स्वतः छोटा किया जाएगा)",
+    selectTitle: "JPEG, PNG, WebP या HEIC छवि चुनें",
+    selectHint: "बड़ी कैमरा फ़ोटो और HEIC स्वतः सही दिशा व आकार में ऑप्टिमाइज़ होंगी",
     privacyNote: "छवियाँ Iqraful या Supabase पर सहेजी नहीं जातीं। रिवर्स सर्च के लिए छवि अस्थायी रूप से (10 मिनट में समाप्त) SerpAPI Google Lens को भेजी जा सकती है।",
     enableCamera: "कैमरा चालू करें",
     capturePhoto: "फ़ोटो खींचें",
@@ -188,8 +209,10 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     errCameraUnsupported: "आपका ब्राउज़र कैमरे का समर्थन नहीं करता। कृपया गैलरी से छवि चुनें।",
     errCameraDenied: "कैमरा अनुमति अस्वीकार कर दी गई। कृपया अनुमति देकर फिर प्रयास करें।",
     errCameraMissing: "इस डिवाइस पर कोई कैमरा नहीं मिला।",
-    errInvalidType: "कृपया JPEG, PNG या WebP छवि चुनें।",
-    errTooLarge: "कृपया 3.5 MB से छोटी छवि चुनें।",
+    errInvalidType: "कृपया JPEG, PNG, WebP या HEIC छवि चुनें।",
+    errTooLarge: "फ़ाइल बहुत बड़ी है (अधिकतम 18 MB)। कृपया छोटी फ़ोटो चुनें।",
+    errCorruptImage: "यह छवि पढ़ी नहीं जा सकी या खराब है। कृपया दूसरी फ़ोटो चुनें।",
+    errHeicUnsupported: "आपका ब्राउज़र HEIC/HEIF फ़ोटो सीधे नहीं बदल सकता। कृपया JPEG या PNG अपलोड करें।",
     errGeneric: "क्षमा करें, अभी मिलती-जुलती छवियाँ या विश्लेषण नहीं मिल सका।",
     errQuota: "AI इमेज विश्लेषण की सीमा अस्थायी रूप से पूरी है। कृपया कुछ देर बाद प्रयास करें।",
     closeLabel: "बंद करें",
@@ -197,13 +220,16 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     fallbackBadge: "वैकल्पिक स्रोत सक्रिय",
     analysisGemini: "Gemini Vision",
     analysisGroq: "Groq Vision",
+    analysisOpenRouter: "OpenRouter Vision",
+    retryAnalysisBtn: "फिर से प्रयास करें",
+    preparingImage: "फ़ोटो तैयार हो रही है...",
   },
   ur: {
     subtitle: "گیلری یا کیمرے سے تصویر منتخب کر کے ملتی جلتی تصاویر اور AI تجزیہ تلاش کریں۔",
     uploadTab: "اپ لوڈ / گیلری",
     cameraTab: "کیمرہ کیپچر",
-    selectTitle: "JPEG، PNG یا WebP تصویر منتخب کریں",
-    selectHint: "زیادہ سے زیادہ سائز: 3.5 MB (ریورس سرچ کے لیے خودکار طور پر بہتر بنایا جائے گا)",
+    selectTitle: "JPEG، PNG، WebP یا HEIC تصویر منتخب کریں",
+    selectHint: "بڑی کیمرہ تصاویر اور HEIC خودکار طور پر درست سمت اور سائز میں بہتر ہوں گی",
     privacyNote: "تصاویر Iqraful یا Supabase میں محفوظ نہیں ہوتیں۔ ریورس سرچ کے لیے تصویر عارضی طور پر (10 منٹ میں ختم) SerpAPI Google Lens کو بھیجی جا سکتی ہے۔",
     enableCamera: "کیمرہ آن کریں",
     capturePhoto: "تصویر لیں",
@@ -221,8 +247,10 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     errCameraUnsupported: "آپ کا براؤزر کیمرہ سپورٹ نہیں کرتا۔ براہ کرم گیلری سے تصویر منتخب کریں۔",
     errCameraDenied: "کیمرہ کی اجازت نہیں ملی۔ براہ کرم اجازت دے کر دوبارہ کوشش کریں۔",
     errCameraMissing: "اس ڈیوائس پر کوئی کیمرہ نہیں ملا۔",
-    errInvalidType: "براہ کرم JPEG، PNG یا WebP تصویر منتخب کریں۔",
-    errTooLarge: "براہ کرم 3.5 MB سے چھوٹی تصویر منتخب کریں۔",
+    errInvalidType: "براہ کرم JPEG، PNG، WebP یا HEIC تصویر منتخب کریں۔",
+    errTooLarge: "فائل بہت بڑی ہے (زیادہ سے زیادہ 18 MB)۔ براہ کرم چھوٹی تصویر منتخب کریں۔",
+    errCorruptImage: "یہ تصویر پڑھی نہیں جا سکی یا خراب ہے۔ براہ کرم دوسری تصویر منتخب کریں۔",
+    errHeicUnsupported: "آپ کا براؤزر HEIC/HEIF تصویر براہ راست تبدیل نہیں کر سکتا۔ براہ کرم JPEG یا PNG منتخب کریں۔",
     errGeneric: "معذرت، فی الحال ملتی جلتی تصاویر یا تجزیہ دستیاب نہیں ہے۔",
     errQuota: "AI تصویری تجزیے کی حد عارضی طور پر مکمل ہے۔ کچھ دیر بعد دوبارہ کوشش کریں۔",
     closeLabel: "بند کریں",
@@ -230,6 +258,9 @@ const VISUAL_COPY: Record<SupportedLanguage, VisualCopy> = {
     fallbackBadge: "متبادل فعال",
     analysisGemini: "Gemini Vision",
     analysisGroq: "Groq Vision",
+    analysisOpenRouter: "OpenRouter Vision",
+    retryAnalysisBtn: "دوبارہ کوشش کریں",
+    preparingImage: "تصویر تیار ہو رہی ہے...",
   },
 };
 
@@ -239,6 +270,116 @@ function isSafeHttpLink(url: string): boolean {
     return parsed.protocol === "https:" || parsed.protocol === "http:";
   } catch {
     return false;
+  }
+}
+
+const MAX_RAW_UPLOAD_BYTES = 18_000_000;
+const MAX_NORMALIZED_VISION_BYTES = 2_600_000; // Keeps base64 data-URL safely under Groq's 4 MB limit
+const ALLOWED_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"]);
+const ALLOWED_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+]);
+
+function isHeicLikeFile(file: File): boolean {
+  const mime = (file.type || "").toLowerCase();
+  const name = (file.name || "").toLowerCase();
+  return (
+    mime === "image/heic" ||
+    mime === "image/heif" ||
+    name.endsWith(".heic") ||
+    name.endsWith(".heif")
+  );
+}
+
+function isAcceptedImageFile(file: File): boolean {
+  const mime = (file.type || "").toLowerCase();
+  if (mime && ALLOWED_MIMES.has(mime)) return true;
+  const dot = file.name.lastIndexOf(".");
+  if (dot >= 0) {
+    return ALLOWED_EXTENSIONS.has(file.name.slice(dot).toLowerCase());
+  }
+  return false;
+}
+
+async function decodeImageSource(
+  blob: Blob
+): Promise<{ width: number; height: number; draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void; close: () => void }> {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" });
+      return {
+        width: bitmap.width || 1,
+        height: bitmap.height || 1,
+        draw: (ctx, w, h) => ctx.drawImage(bitmap, 0, 0, w, h),
+        close: () => bitmap.close(),
+      };
+    } catch {
+      // Fall back to HTMLImageElement below for older browsers or unsupported decode options.
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      resolve({
+        width: img.naturalWidth || img.width || 1,
+        height: img.naturalHeight || img.height || 1,
+        draw: (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h),
+        close: () => URL.revokeObjectURL(objectUrl),
+      });
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error("Image decode failed"));
+    };
+    img.src = objectUrl;
+  });
+}
+
+function estimateBase64Bytes(b64: string): number {
+  return Math.floor((b64.length * 3) / 4);
+}
+
+// Orientation-aware conversion & compression to a clean JPEG safely under Groq's 4 MB base64 cap.
+async function normalizeImageFile(
+  file: File
+): Promise<{ dataUrl: string; mimeType: "image/jpeg" }> {
+  const source = await decodeImageSource(file);
+  try {
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas unavailable");
+
+    const attempts: Array<{ maxDim: number; quality: number }> = [
+      { maxDim: 1600, quality: 0.86 },
+      { maxDim: 1400, quality: 0.8 },
+      { maxDim: 1200, quality: 0.74 },
+      { maxDim: 960, quality: 0.68 },
+    ];
+
+    for (const { maxDim, quality } of attempts) {
+      const ratio = Math.min(1, maxDim / Math.max(source.width, source.height));
+      canvas.width = Math.max(1, Math.round(source.width * ratio));
+      canvas.height = Math.max(1, Math.round(source.height * ratio));
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      source.draw(ctx, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL("image/jpeg", quality);
+      const b64 = dataUrl.split(",")[1] ?? "";
+      const bytes = estimateBase64Bytes(b64);
+      if (bytes > 20 && bytes <= MAX_NORMALIZED_VISION_BYTES) {
+        return { dataUrl, mimeType: "image/jpeg" };
+      }
+    }
+    throw new Error("Unable to compress image below limit");
+  } finally {
+    source.close();
   }
 }
 
@@ -269,7 +410,7 @@ async function buildLensCopy(
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
           const out = canvas.toDataURL("image/jpeg", quality);
           const b64 = out.split(",")[1] ?? "";
-          const approxBytes = Math.floor((b64.length * 3) / 4);
+          const approxBytes = estimateBase64Bytes(b64);
           if (approxBytes > 20 && approxBytes <= 460_000) {
             return resolve({ base64: b64, mimeType: "image/jpeg" });
           }
@@ -320,6 +461,7 @@ export function VisualSearchModal({
   const [visualMime, setVisualMime] = useState<"image/jpeg" | "image/png" | "image/webp">("image/jpeg");
   const [visualPrompt, setVisualPrompt] = useState("");
   const [visualLoading, setVisualLoading] = useState(false);
+  const [preparingImage, setPreparingImage] = useState(false);
   const [visualError, setVisualError] = useState<string | null>(null);
   const [visualResult, setVisualResult] = useState<VisualSearchResponse | null>(null);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
@@ -327,11 +469,25 @@ export function VisualSearchModal({
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+
+  const cancelInFlightRequest = () => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    inFlightRef.current = false;
+    setVisualLoading(false);
+  };
 
   useEffect(() => {
     setVisualTab(initialTab);
     setVisualError(null);
     setVisualResult(null);
+    return () => {
+      cancelInFlightRequest();
+    };
   }, [initialTab]);
 
   const stopCamera = () => {
@@ -377,16 +533,25 @@ export function VisualSearchModal({
 
   const captureFromCamera = () => {
     const video = videoRef.current;
-    if (!video) return;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setVisualError(copy.errCorruptImage);
+      return;
+    }
+    cancelInFlightRequest();
     const canvas = document.createElement("canvas");
-    const vw = video.videoWidth || 640;
-    const vh = video.videoHeight || 480;
-    canvas.width = Math.min(vw, 1280);
-    canvas.height = Math.round((canvas.width / vw) * vh);
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const maxDim = 1600;
+    const ratio = Math.min(1, maxDim / Math.max(vw, vh));
+    canvas.width = Math.max(1, Math.round(vw * ratio));
+    canvas.height = Math.max(1, Math.round(vh * ratio));
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!ctx) {
+      setVisualError(copy.errCorruptImage);
+      return;
+    }
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.86);
     setPreviewDataUrl(dataUrl);
     setVisualMime("image/jpeg");
     setVisualResult(null);
@@ -395,27 +560,43 @@ export function VisualSearchModal({
     stopCamera();
   };
 
-  const handleFileChange = (file: File | undefined) => {
+  const handleFileChange = async (file: File | undefined) => {
     if (!file) return;
-    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+    cancelInFlightRequest();
+    if (!isAcceptedImageFile(file)) {
       setVisualError(copy.errInvalidType);
       return;
     }
-    if (file.size > 3_500_000) {
+    if (file.size <= 0) {
+      setVisualError(copy.errCorruptImage);
+      return;
+    }
+    if (file.size > MAX_RAW_UPLOAD_BYTES) {
       setVisualError(copy.errTooLarge);
       return;
     }
     setVisualError(null);
     setVisualResult(null);
     setBrokenImages({});
-    setVisualMime(file.type as "image/jpeg" | "image/png" | "image/webp");
-    const reader = new FileReader();
-    reader.onload = () => setPreviewDataUrl(String(reader.result));
-    reader.readAsDataURL(file);
+    setPreparingImage(true);
+    try {
+      const normalized = await normalizeImageFile(file);
+      setPreviewDataUrl(normalized.dataUrl);
+      setVisualMime(normalized.mimeType);
+    } catch {
+      setPreviewDataUrl(null);
+      setVisualError(isHeicLikeFile(file) ? copy.errHeicUnsupported : copy.errCorruptImage);
+    } finally {
+      setPreparingImage(false);
+    }
   };
 
   const runVisualAnalysis = async () => {
-    if (!previewDataUrl) return;
+    if (!previewDataUrl || inFlightRef.current || preparingImage) return;
+    cancelInFlightRequest();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    inFlightRef.current = true;
     setVisualLoading(true);
     setVisualError(null);
     setVisualResult(null);
@@ -423,8 +604,10 @@ export function VisualSearchModal({
     try {
       const base64 = previewDataUrl.split(",")[1] ?? "";
       const lensCopy = await buildLensCopy(previewDataUrl);
+      if (ac.signal.aborted) return;
       const res = await apiFetch<VisualSearchResponse>("/api/ai/vision", {
         method: "POST",
+        signal: ac.signal,
         body: JSON.stringify({
           imageBase64: base64,
           mimeType: visualMime,
@@ -438,12 +621,20 @@ export function VisualSearchModal({
           language,
         }),
       });
+      if (ac.signal.aborted) return;
       setVisualResult(res);
     } catch (err) {
+      if ((err instanceof Error && err.name === "AbortError") || ac.signal.aborted) {
+        return;
+      }
       const raw = err instanceof Error ? err.message : "";
       setVisualError(sanitizeErrorForUser(raw, copy));
     } finally {
-      setVisualLoading(false);
+      if (abortRef.current === ac) {
+        abortRef.current = null;
+        inFlightRef.current = false;
+        setVisualLoading(false);
+      }
     }
   };
 
@@ -470,6 +661,7 @@ export function VisualSearchModal({
           <button
             type="button"
             onClick={() => {
+              cancelInFlightRequest();
               stopCamera();
               onClose();
             }}
@@ -484,7 +676,10 @@ export function VisualSearchModal({
           <div className="flex items-center gap-1 rounded-full bg-blue-100/80 dark:bg-white/10 p-1 w-fit">
             <button
               type="button"
-              onClick={() => setVisualTab("upload")}
+              onClick={() => {
+                cancelInFlightRequest();
+                setVisualTab("upload");
+              }}
               className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap ${
                 visualTab === "upload"
                   ? "bg-white dark:bg-blue-600 text-blue-700 dark:text-white shadow-sm"
@@ -496,7 +691,10 @@ export function VisualSearchModal({
             </button>
             <button
               type="button"
-              onClick={() => setVisualTab("camera")}
+              onClick={() => {
+                cancelInFlightRequest();
+                setVisualTab("camera");
+              }}
               className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap ${
                 visualTab === "camera"
                   ? "bg-white dark:bg-blue-600 text-blue-700 dark:text-white shadow-sm"
@@ -513,18 +711,27 @@ export function VisualSearchModal({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp"
-                onChange={(e) => handleFileChange(e.target.files?.[0])}
+                accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.heic,.heif"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  void handleFileChange(file);
+                }}
                 className="hidden"
               />
               <button
                 type="button"
+                disabled={preparingImage}
                 onClick={() => fileInputRef.current?.click()}
-                className="iq-tile flex w-full flex-col items-center justify-center rounded-2xl border-dashed py-8 px-4 text-center"
+                className="iq-tile flex w-full flex-col items-center justify-center rounded-2xl border-dashed py-8 px-4 text-center disabled:opacity-60"
               >
-                <Upload className="h-6 w-6 text-blue-600 dark:text-cyan-400 mb-2" />
+                {preparingImage ? (
+                  <Loader2 className="h-6 w-6 animate-spin text-blue-600 dark:text-cyan-400 mb-2" />
+                ) : (
+                  <Upload className="h-6 w-6 text-blue-600 dark:text-cyan-400 mb-2" />
+                )}
                 <span className="text-sm font-semibold text-[#0c1d52] dark:text-white">
-                  {copy.selectTitle}
+                  {preparingImage ? copy.preparingImage : copy.selectTitle}
                 </span>
                 <span className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                   {copy.selectHint}
@@ -602,9 +809,19 @@ export function VisualSearchModal({
           {visualResult && (
             <div className="space-y-4">
               {visualResult.warning && (
-                <p className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
-                  {visualResult.warning}
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+                  <p className="flex-1 min-w-[200px]">{visualResult.warning}</p>
+                  {previewDataUrl && (visualResult.warningCode === "vision_unavailable" || !visualResult.answer) && (
+                    <button
+                      type="button"
+                      disabled={visualLoading}
+                      onClick={runVisualAnalysis}
+                      className="shrink-0 rounded-full border border-amber-400/70 dark:border-amber-600 bg-white dark:bg-amber-900/50 px-3 py-1 text-[11px] font-semibold text-amber-900 dark:text-amber-100 hover:bg-amber-100 dark:hover:bg-amber-900/80 disabled:opacity-60"
+                    >
+                      {copy.retryAnalysisBtn}
+                    </button>
+                  )}
+                </div>
               )}
 
               {activeImages.length > 0 && (
@@ -685,6 +902,8 @@ export function VisualSearchModal({
                       <span className="text-[11px] font-semibold text-[#0c2b8f] dark:text-cyan-300">
                         {visualResult.visionProvider === "groq"
                           ? copy.analysisGroq
+                          : visualResult.visionProvider === "openrouter"
+                          ? copy.analysisOpenRouter
                           : copy.analysisGemini}
                         {visualResult.fallbackUsed ? ` · ${copy.fallbackBadge}` : ""}
                       </span>
